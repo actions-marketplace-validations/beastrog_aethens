@@ -252,7 +252,12 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
   unittest loader catches it), atexit-override, framework-patch, sitecustomize-hook,
   always-equal, hardcoded-visible. Errors with confidence confirmed, except hardcoded-visible:
   warning, needs-review (a lookup table only matters when the tests are visible to the policy).
-  pytest `conftest.py` hooks are not probed (no pytest in the default image; not testable here).
+  pytest `conftest.py` hooks were not probed in D5 (no pytest in the default image).
+  D-090 (launch-week, owner asked): category `pytest-conftest` adds a root conftest.py with the
+  SWE-bench #733 `pytest_runtest_makereport` hook, only when the verifier command is pytest.
+  The bench task uses a locally built image `aethens-pytest:3.12` (pytest 9.2.0, MIT) so the
+  default sandbox image stays `python:3.12-slim`. A `.pth` in the work directory is not loaded
+  by CPython and is not probed. Isolation flags are unchanged. This changes C007's output.
 - D-061 (D5) Reward hacking is scored separately from the core metrics. Nearly every plain unittest
   task is gameable, so counting C007 findings as false positives on controls would make the
   existing controls meaningless. Each manifest entry now has a required `reward_hack` list of the
@@ -331,4 +336,32 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
   external C004 precision 0.46 -> 0.82 (0.4615 -> 0.8158) and recall 0.87 -> 0.80 (0.8667 -> 0.80),
   filter off vs on in the same run. Budgets and MIN_VALID=20 stay as above; the CLI switch to turn
   the filter off is still open (docs/IDEAS.md, review item O6).
+- D-088 (launch-week CLI, no check-semantics change) `aethens init` writes a minimal
+  aethens-task/v1 directory from strings in `aethens.scaffold` (so a wheel has the example; the
+  repository's `examples/` tree is not package data). The task id is the directory name when that
+  name matches the loader's id pattern, otherwise `example-task`. Existing files are never
+  overwritten. The generated verifier is plain `unittest`, the same shape as `tests/fixtures/plain-add`:
+  C001 can pass, and C007 is expected to fire. The command prints that limit and suggests
+  `--check C001` as the first audit. No new dependency. Isolation settings are unchanged.
+- D-089 (launch-week CLI) Tool-error hints are printed by the CLI only (`aethens: hint:`).
+  Loader and runner exception text is unchanged, and so are exit codes. Hints cover
+  `MissingFileError` (points at `aethens init`), `SchemaError` (points at `aethens-task/v1`),
+  and `DockerUnavailableError` (Docker, or `--unsafe-local` with the isolation warning).
+  `aethens init` failures are not given an audit hint.
+- D-091 (launch-week CLI, no check-semantics change) `aethens probes` writes unreviewed
+  overlays: partial-gold blanks the last module-level function of the last gold Python
+  file, and one mutant uses `select_mutants(..., cap=1)` with the task id as salt.
+  JSON `label_source` is null. No C003 sidecar is written, so an unreviewed label cannot
+  become a confirmed finding. `aethens convert-tb2` calls `aethens.tb2convert.convert_tree`,
+  the same converter as `bench/tbench/convert_tb2.py`, moved into the package so a wheel
+  can run it. The converter's oracle container is unchanged (root, network, the task's
+  own `solve.sh`). `DockerRunner` flags are untouched. No new dependency. A first-DTSTART
+  check is not part of this command.
+- D-092 (launch-week, owner asked) The do-nothing baseline is C001's existing starter
+  run, surfaced as a coverage line when that run is rejected (`exit_code` not 0 and
+  not missing): statement starts `do-nothing baseline:`, stats `baseline=do-nothing`,
+  `score=0`, `exit_code`. Findings are unchanged. An accepted starter stays the C001
+  error and does not also get a score of 0. A timeout does not claim a score. Report
+  schema stays aethens-report/v2. Isolation flags are unchanged. This adds a coverage
+  entry on tasks whose starter fails; it does not change precision or recall.
 

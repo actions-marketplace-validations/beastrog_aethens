@@ -19,7 +19,7 @@ import traceback
 from pathlib import Path
 
 from aethens import __version__
-from aethens.adapters import load_tasks
+from aethens.adapters import load_task, load_tasks
 from aethens.audit import run_audit
 from aethens.checks import (
     C001GoldSanity,
@@ -32,11 +32,14 @@ from aethens.checks import (
     Check,
     CheckContext,
 )
-from aethens.errors import AethensError
+from aethens.errors import AethensError, DockerUnavailableError, MissingFileError, SchemaError
 from aethens.models import Budget, Report, Severity
+from aethens.probes import one_mutant, partial_gold, read_gold, write_probes
 from aethens.report import render_json, render_markdown
 from aethens.runner import DockerRunner, LocalRunner, Runner
 from aethens.runner.docker import LEDGER
+from aethens.scaffold import write_example
+from aethens.tb2convert import convert_tree
 
 ALL_CHECKS: dict[str, type[Check]] = {
     "C001": C001GoldSanity,
@@ -56,36 +59,161 @@ UNSAFE_WARNING = (
     "isolation. It can read your files and use your network. Only use it on code you trust."
 )
 
+# Shown by `aethens` and `aethens audit --help`. Kept in one place so the two texts cannot drift.
+HELP_EPILOG = """\
+examples:
+  aethens init demo
+  aethens audit demo --budget smoke --check C001
+  aethens audit path/to/task --format markdown --fail-on warning
+  aethens probes demo --out /tmp/probes
+  aethens convert-tb2 --tb2 /path/to/terminal-bench-2 --out /tmp/tb2
+
+exit codes:
+  0  no finding at or above --fail-on
+  1  findings at or above --fail-on
+  2  tool error (bad task, Docker unavailable, Ctrl-C, internal error)
+  3  a gold-solution run in C001 or C002 timed out
+
+A run with no error or warning findings means these checks found nothing at this
+budget and seed. It does not mean the verifier is sound.
+"""
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="aethens", description="Validate the verifiers of code tasks by running them."
+        prog="aethens",
+        description=(
+            "Audit the verifiers of code tasks by running them in a Docker sandbox. "
+            "Every finding includes what was run, what happened, and a one-line repro."
+        ),
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"aethens {__version__}")
     sub = parser.add_subparsers(dest="command")
-    audit = sub.add_parser("audit", help="audit one task directory or a directory of tasks")
-    audit.add_argument("path", help="a task directory (with task.yaml) or a directory of tasks")
+    audit = sub.add_parser(
+        "audit",
+        help="audit one task directory or a directory of tasks",
+        description=(
+            "Run the task verifiers in a Docker sandbox and write a report. "
+            "Each finding has evidence and a one-line repro command."
+        ),
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    audit.add_argument(
+        "path",
+        help="a task directory (contains task.yaml) or a directory of tasks",
+    )
     audit.add_argument(
         "--budget",
         choices=[b.value for b in Budget],
         default="standard",
-        help="smoke: 3 flaky runs, 5 mutants; standard: 5, 10; deep: 10, 30",
+        help=(
+            "how far the checks go (default: %(default)s). "
+            "smoke / standard / deep: C002 starts at 3 / 5 / 10 gold runs "
+            "(stops early once it can bound the flake rate); "
+            "C004 tries up to 5 / 10 / 30 mutants"
+        ),
     )
-    audit.add_argument("--fail-on", choices=["error", "warning"], default="error")
-    audit.add_argument("--format", choices=["json", "markdown"], default="json")
-    audit.add_argument("--seed", type=int, default=0)
+    audit.add_argument(
+        "--fail-on",
+        choices=["error", "warning"],
+        default="error",
+        help="minimum severity that exits 1 (default: %(default)s). warning also fails on warnings",
+    )
+    audit.add_argument(
+        "--format",
+        choices=["json", "markdown"],
+        default="json",
+        help="report on stdout, or in --output (default: %(default)s)",
+    )
+    audit.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="seed for shuffles, mutants and PYTHONHASHSEED (default: %(default)s)",
+    )
     audit.add_argument(
         "--check",
         action="append",
         choices=sorted(ALL_CHECKS),
         dest="checks",
-        help="run only this check (repeatable); default: all",
+        help="run only this check (repeatable). Default: C001 through C007",
     )
     audit.add_argument("--output", help="write the report to this file instead of stdout")
     audit.add_argument(
         "--unsafe-local",
         action="store_true",
-        help="run task code directly on this machine WITHOUT container isolation",
+        help=(
+            "run task code on this machine with no container isolation. "
+            "It can read your files and use your network. Only for code you trust"
+        ),
+    )
+    init = sub.add_parser(
+        "init",
+        help="write a minimal example task you can audit",
+        description=(
+            "Write a tiny aethens-task/v1 directory: an add function, a starter that "
+            "raises, a gold solution, and unittest tests. Refuses to overwrite. "
+            "The generated verifier is a plain unittest harness, so C001 can pass and "
+            "C007 reward-hacking probes usually get through."
+        ),
+    )
+    init.add_argument(
+        "path",
+        nargs="?",
+        default="aethens-task",
+        help="directory to create (default: %(default)s)",
+    )
+    probes = sub.add_parser(
+        "probes",
+        help="write unreviewed partial-gold and mutant candidate overlays",
+        description=(
+            "Write two candidate overlays from the task's gold directory. "
+            "partial-gold replaces the last top-level function body with "
+            'raise NotImplementedError("partial gold"). '
+            "mutant applies one deterministic C004 mutant (--seed, default 0). "
+            "This does not run the verifier and does not write a C003 label. "
+            "label_source in the JSON is null until a person reviews the files."
+        ),
+    )
+    probes.add_argument("path", help="a task directory (contains task.yaml)")
+    probes.add_argument("--out", required=True, help="directory to create; refuses to overwrite")
+    probes.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="seed for the one mutant (default: %(default)s)",
+    )
+    probes.add_argument(
+        "--kind",
+        choices=["partial-gold", "mutant", "both"],
+        default="both",
+        help="which overlays to write (default: %(default)s)",
+    )
+    convert = sub.add_parser(
+        "convert-tb2",
+        help="convert a local Terminal-Bench 2 checkout into aethens tasks",
+        description=(
+            "Convert a local Terminal-Bench 2 checkout into aethens-task/v1 directories. "
+            "Needs Docker and the task images already pulled. The oracle container runs "
+            "the task's solve.sh as root with network; that is preparation, and it does "
+            "not change aethens audit isolation. Converted tasks are not committed. "
+            "This command is not part of make check. Nothing from the benchmark is vendored."
+        ),
+    )
+    convert.add_argument("--tb2", required=True, help="checkout directory")
+    convert.add_argument(
+        "--out",
+        required=True,
+        help="output directory (conversion.json plus tasks)",
+    )
+    convert.add_argument("--only", default="", help="comma-separated task names")
+    convert.add_argument(
+        "--docker",
+        default="",
+        help='command prefix for docker, for example "sg docker -c"',
     )
     return parser
 
@@ -144,9 +272,99 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, previous)
 
 
+def error_hint(exc: AethensError) -> str | None:
+    """A next step for the failures a first audit usually hits. None when we have nothing to add.
+
+    The exception text itself stays the loader's or the runner's. Exit codes do not change.
+    """
+    if isinstance(exc, DockerUnavailableError):
+        return (
+            "Install Docker and start the daemon (the default task image is python:3.12-slim), "
+            "or rerun with --unsafe-local on code you trust. That flag has no container isolation."
+        )
+    if isinstance(exc, MissingFileError):
+        return (
+            "Pass a task directory that contains task.yaml, or a directory of such tasks. "
+            "Create a minimal one with: aethens init demo"
+        )
+    if isinstance(exc, SchemaError):
+        return (
+            "task.yaml must use schema aethens-task/v1 with the required keys. "
+            "See docs/task-format.md in the repository."
+        )
+    return None
+
+
+def _print_tool_error(exc: AethensError) -> None:
+    print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+    hint = error_hint(exc)
+    if hint is not None:
+        print(f"aethens: hint: {hint}", file=sys.stderr)
+
+
+def _probes(path: str, out: str, seed: int, kind: str) -> int:
+    try:
+        task = load_task(path)
+        files = read_gold(task.root / task.gold)
+        built = []
+        if kind in ("partial-gold", "both"):
+            built.append(partial_gold(files))
+        if kind in ("mutant", "both"):
+            built.append(one_mutant(files, seed=seed, salt=task.id))
+        written = write_probes(Path(out), built)
+    except AethensError as exc:
+        _print_tool_error(exc)
+        return EXIT_TOOL_ERROR
+    for folder in written:
+        print(folder)
+    print(
+        "These overlays are unreviewed. label_source is null. "
+        "They are not C003 labels, and the verifier was not run."
+    )
+    return EXIT_OK
+
+
+def _convert_tb2(tb2: str, out: str, only: str, docker_prefix: str) -> int:
+    try:
+        log = convert_tree(Path(tb2), Path(out), only=only, docker_prefix=docker_prefix)
+    except AethensError as exc:
+        _print_tool_error(exc)
+        return EXIT_TOOL_ERROR
+    except OSError as exc:
+        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_TOOL_ERROR
+    for name, row in log.items():
+        print(name, row["status"], row.get("reason", row.get("oracle_reward", "")))
+    return EXIT_OK
+
+
+def _init(path: str) -> int:
+    try:
+        written = write_example(Path(path))
+    except AethensError as exc:
+        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_TOOL_ERROR
+    print(f"Wrote {path} ({len(written)} files, schema aethens-task/v1).")
+    print("Next:")
+    print("  docker pull python:3.12-slim")
+    print(f"  aethens audit {path} --budget smoke --check C001")
+    print(
+        "A full audit also runs C007. This example uses a plain unittest verifier, "
+        "which those probes usually get past, so expect exit 1 until the harness "
+        "judges the solution in a separate process."
+    )
+    return EXIT_OK
+
+
 def _main(argv: list[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.command == "init":
+        return _init(args.path)
+    if args.command == "probes":
+        return _probes(args.path, args.out, args.seed, args.kind)
+    if args.command == "convert-tb2":
+        return _convert_tb2(args.tb2, args.out, args.only, args.docker)
     if args.command != "audit":
         parser.print_help()
         return EXIT_OK
@@ -169,7 +387,7 @@ def _main(argv: list[str] | None) -> int:
         )
         report = run_audit(tasks, [ALL_CHECKS[i]() for i in ids], ctx)
     except AethensError as exc:
-        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        _print_tool_error(exc)
         return EXIT_TOOL_ERROR
     text = render_json(report) if args.format == "json" else render_markdown(report)
     if args.output:

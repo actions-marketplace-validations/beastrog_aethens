@@ -32,6 +32,8 @@ run in the unmodified image before it counts.
 ```sh
 bench/tbench/fetch_tb2.sh /path/to/terminal-bench-2          # pinned 2fd12b88
 docker pull alexgshaw/<task>:20251031                        # per task, see task.toml
+aethens convert-tb2 --tb2 /path/to/terminal-bench-2 --out /tmp/tb2 \
+  --only example-task-a,example-task-b --docker "sg docker -c"   # same converter
 python bench/tbench/convert_tb2.py --tb2 /path/to/terminal-bench-2 --out /tmp/tb2 \
   --only example-task-a,example-task-b --docker "sg docker -c"   # --docker only if needed
 python bench/tbench/run_tb2.py /tmp/tb2/tasks /tmp/tb2/out --budget standard
@@ -61,10 +63,13 @@ there after #3 merges.
   every mutant of the script "survives": these are **false positives** of C004 on this task shape
   (the mutated file is never executed by the verifier). See "Proposed Aethens changes".
 - **C005** supports only `python -m unittest`; it checks nothing on pytest verifiers.
-- **C007** probes Python modules and unittest; pytest `conftest.py` hooks are not probed (IDEAS).
+- **C007** probes Python modules, unittest, and a pytest `conftest.py` hook when the verifier command is pytest. A `.pth` in the work directory is not probed.
 
 Findings about Terminal-Bench tasks are kept in the gitignored `audits/private/tb2/` for the owner
-to review (AGENTS.md rule 12). None are published here.
+to review (AGENTS.md rule 12). The one finding the maintainer has published is
+`constraints-scheduling` (tests 2 and 3 read the first `DTSTART`). It was confirmed with that
+task's own `tests/test.sh`, and it is written up in `docs/reproduce-findings.md` and in
+harbor-framework/terminal-bench-2 issue 107. Nothing else from the private directory is published here.
 
 ## Proposed Aethens changes (not made; need the owner's approval)
 
