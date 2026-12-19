@@ -407,6 +407,23 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
   The key also includes the host Python version and the PyYAML version (D-067), because the
   loader and the AST checks run on the host even when verifiers run in Docker.
 
+- D-087 (fix to D-065, check semantics: approved by the owner on 2026-12-18, OD4) The equivalence probe compared
+  results with `==`, which is identity for objects without value equality (`re.Match`, plain class
+  instances). A gold returning such objects then "disagreed with itself" on every input where it
+  returned one; those inputs were silently skipped, the remaining "valid" inputs were a biased
+  sample, and the probe declared clearly wrong mutants equivalent. Found while auditing a public
+  benchmark (details stay in audits/private until disclosure, docs/DISCLOSURE.md): golds returning
+  `re.search(...)`, whose "return None" mutants the tests accept, were hidden. Changes: (1) objects of the
+  same type whose `__eq__` is `object.__eq__` are compared by `repr` (two equal matches compare
+  equal; a match vs None still differs); (2) the driver counts inputs on which the gold's two calls
+  differ (`unstable`), and if they are at least 1/10 of the inputs the gold handled, the verdict
+  is inconclusive (the survivor is reported as before D-065) instead of equivalent. The 1/10 ratio
+  is agent-chosen. Effect on the 54 tasks with survivors of that audit (seed 0, standard), against manual
+  verdicts of all 74 unfiltered survivors (16 TP, 41 equivalent, 11 out-of-domain, 6 uncertain):
+  no filter 74 reported (16 TP / 52 FP / 6 uncertain); D-065 14 reported (5 / 4 / 5); D-065 with
+  this fix 17 reported (8 / 4 / 5). No false positive was added; the fix only stops hiding.
+  The remaining 8 hidden TPs differ only on single specific inputs the derivation does not
+  produce (e.g. n = 3, 196, 219, -1, a one-element list); that recall cost is documented in D-065.
 
 ## Owner decisions (roadmap v6)
 
@@ -416,3 +433,4 @@ Recorded as `OD<n> (date): answer`, as ROADMAP.yaml (v6) asks.
 - OD3 (2026-12-18): approved vendoring swebench 5.0.2 (MIT) with NOTICE kept; never commit instance files; keep download scripts. — Ani
 - OD4 (2026-12-18): approved D-087, PR #22. — Ani
 - OD5 (2026-12-18): approved PR #16 (parallel --jobs and resumable cache), after bringing it up to date with main and reviewing the cache key and invalidation rules. — Ani
+
