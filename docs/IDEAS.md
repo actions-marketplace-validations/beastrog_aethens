@@ -34,7 +34,19 @@ Ideas that came up during the build. AGENTS.md rule 14: write them here, do not 
 - External bench: add EvalPlus MBPP+ (re-check MBPP CC-BY-4.0 and MBPP+ Apache-2.0 first) and any
   public dataset with labelled flaky, order-dependent or over-specified tests, so C002/C005/C006 get
   real recall numbers, not only false-positive counts.
+
+- (27 Nov 2026) Prime Intellect `verifiers` environment importer: run an environment's reward
+  functions inside the sandbox on gold and on probe completions (D-085).
+- (27 Nov 2026) Harbor / Terminal-Bench runner profile with dependencies baked at image build
+  time (D-084, needs owner approval; opt-in and off by default if built).
+- (27 Nov 2026) Patch-hunk mutation for SWE-bench: mutate only the lines the gold patch touches
+  (C004 currently needs whole Python files in gold/).
 - C004: a CLI switch to turn the equivalent-mutant filter off (`--no-equivalence-filter`), and a
   deeper probe budget that also reuses inputs across survivors of the same task (D-065).
 - C004: precondition inference for the equivalence probe (skip derived inputs the gold's own guards
   or docstring examples suggest are outside the domain) to cut the remaining false positives.
+- Split the result cache per check, so adding a check does not rerun the checks that are already
+  cached for that task. Today the key covers the whole check list (D-067).
+- A future report schema could say which tasks were cache hits. v2 has no such field, on purpose.
+- Cooperative cancel of a container that has already started, so Ctrl+C does not wait out
+  `timeout_s`. The runner has no cancel channel today (D-068); isolation flags would stay as they are.

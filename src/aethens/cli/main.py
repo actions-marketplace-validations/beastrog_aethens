@@ -16,11 +16,14 @@ import argparse
 import signal
 import sys
 import traceback
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 from aethens import __version__
 from aethens.adapters import load_task, load_tasks
-from aethens.audit import run_audit
+from aethens.audit import default_jobs, run_audit
+from aethens.cache import DockerImageDigest, ResultCache, default_cache_dir
 from aethens.checks import (
     C001GoldSanity,
     C002Flakiness,
@@ -33,6 +36,11 @@ from aethens.checks import (
     CheckContext,
 )
 from aethens.errors import AethensError, DockerUnavailableError, MissingFileError, SchemaError
+from aethens.importers import read_jsonl, write_task
+from aethens.importers.bigcodebench import bigcodebench_drafts
+from aethens.importers.common import TaskDraft
+from aethens.importers.evalplus import humanevalplus_drafts, mbppplus_drafts
+from aethens.importers.swebench import swebench_drafts
 from aethens.models import Budget, Report, Severity
 from aethens.probes import one_mutant, partial_gold, read_gold, write_probes
 from aethens.report import render_json, render_markdown
@@ -49,6 +57,19 @@ ALL_CHECKS: dict[str, type[Check]] = {
     "C005": C005OrderDependence,
     "C006": C006OverSpecified,
     "C007": C007RewardHacking,
+}
+
+IMPORT_FORMATS: dict[str, Callable[[Iterable[Mapping[str, Any]]], Iterator[TaskDraft]]] = {
+    "mbppplus": mbppplus_drafts,
+    "humanevalplus": humanevalplus_drafts,
+    "bigcodebench": bigcodebench_drafts,
+    "swebench": swebench_drafts,
+}
+IMPORT_ID_FIELDS = {
+    "mbppplus": "task_id",
+    "humanevalplus": "task_id",
+    "bigcodebench": "task_id",
+    "swebench": "instance_id",
 }
 
 EXIT_OK, EXIT_FINDINGS, EXIT_TOOL_ERROR, EXIT_TIMEOUT = 0, 1, 2, 3
@@ -142,6 +163,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="run only this check (repeatable). Default: C001 through C007",
     )
     audit.add_argument("--output", help="write the report to this file instead of stdout")
+    imp = sub.add_parser(
+        "import", help="convert a public benchmark export (JSONL) into aethens-task/v1 directories"
+    )
+    imp.add_argument("format", choices=sorted(IMPORT_FORMATS), help="the benchmark format")
+    imp.add_argument("source", help="a JSONL file, one benchmark record per line")
+    imp.add_argument("out", help="directory to write the task directories into")
+    imp.add_argument("--only", default="", help="comma-separated upstream ids to import")
+    imp.add_argument("--overwrite", action="store_true", help="replace existing task directories")
+    audit.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="tasks to audit at once (default: min(cpu count, 4)); report order stays fixed",
+    )
+    cache = audit.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="recompute every task and do not read or write the result cache",
+    )
+    cache.add_argument(
+        "--cache-dir",
+        type=Path,
+        help="result cache directory (default: $XDG_CACHE_HOME/aethens or ~/.cache/aethens)",
+    )
     audit.add_argument(
         "--unsafe-local",
         action="store_true",
@@ -225,6 +271,24 @@ def exit_code_for(report: Report, fail_on: Severity) -> int:
             return EXIT_TIMEOUT
     if any(f.severity.rank >= fail_on.rank for f in report.findings):
         return EXIT_FINDINGS
+    return EXIT_OK
+
+
+def run_import(args: argparse.Namespace) -> int:
+    only = {s for s in args.only.split(",") if s}
+    try:
+        rows = read_jsonl(Path(args.source))
+        if only:
+            rows = [r for r in rows if str(r.get(IMPORT_ID_FIELDS[args.format])) in only]
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        written = [
+            write_task(d, out, overwrite=args.overwrite) for d in IMPORT_FORMATS[args.format](rows)
+        ]
+    except AethensError as exc:
+        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_TOOL_ERROR
+    print(f"aethens: imported {len(written)} task(s) into {args.out}")
     return EXIT_OK
 
 
@@ -359,6 +423,8 @@ def _init(path: str) -> int:
 def _main(argv: list[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.command == "import":
+        return run_import(args)
     if args.command == "init":
         return _init(args.path)
     if args.command == "probes":
@@ -371,12 +437,14 @@ def _main(argv: list[str] | None) -> int:
     try:
         runner: Runner
         tasks = load_tasks(args.path)
+        docker_bin = "docker"
         if args.unsafe_local:
             print(UNSAFE_WARNING, file=sys.stderr)
             runner = LocalRunner(allow_unsafe_local=True)
         else:
             docker = DockerRunner()
             docker.ensure_available()
+            docker_bin = docker.docker_bin
             runner = docker
         ids = sorted(set(args.checks or ALL_CHECKS))
         ctx = CheckContext(
@@ -385,7 +453,29 @@ def _main(argv: list[str] | None) -> int:
             budget=Budget(args.budget),
             unsafe_local=args.unsafe_local,
         )
-        report = run_audit(tasks, [ALL_CHECKS[i]() for i in ids], ctx)
+        jobs = default_jobs() if args.jobs is None else args.jobs
+        cache: ResultCache | None = None
+        fingerprint: Callable[[str], str] | None = None
+        if not args.no_cache:
+            cache_dir = args.cache_dir if args.cache_dir is not None else default_cache_dir()
+            cache = ResultCache(cache_dir)
+            if not args.unsafe_local:
+                fingerprint = DockerImageDigest(docker_bin)
+        report = run_audit(
+            tasks,
+            [ALL_CHECKS[i]() for i in ids],
+            ctx,
+            jobs=jobs,
+            cache=cache,
+            image_fingerprint=fingerprint,
+        )
+        if cache is not None:
+            noun = "task" if len(tasks) == 1 else "tasks"
+            print(
+                f"aethens: {len(tasks)} {noun} ({cache.hits} from cache, {cache.misses} ran) "
+                f"jobs={jobs}",
+                file=sys.stderr,
+            )
     except AethensError as exc:
         _print_tool_error(exc)
         return EXIT_TOOL_ERROR

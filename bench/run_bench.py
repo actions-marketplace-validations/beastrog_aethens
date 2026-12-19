@@ -2,7 +2,7 @@
 
 Usage: python bench/run_bench.py [--seed 0] [--budget standard] [--update-baseline]
 
-Definitions (docs/AETHENS_PLAN.md section 6):
+Definitions used by this script:
 - A planted defect is found when a finding from the defect's expected check, with at least the
   defect's min_severity (default warning), exists on that task.
 - precision = true findings / (true findings + false positives), counting only error and warning
@@ -230,6 +230,8 @@ def _audit_one(task: Task, seed: int, budget: Budget, runner: DockerRunner) -> l
         C006OverSpecified(),
         C007RewardHacking(),
     ]
+    # jobs stays 1: this file already runs one task per worker. The result cache stays off
+    # so the regression gate always re-executes (D-067).
     report = run_audit([task], checks, CheckContext(runner=runner, seed=seed, budget=budget))
     out: list[dict[str, Any]] = []
     for f in report.findings:

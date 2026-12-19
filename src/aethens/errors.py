@@ -62,3 +62,18 @@ class UnsafeLocalNotAllowedError(RunnerError):
 
 class CheckError(AethensError):
     """A check could not run (for example the gold solution has no Python files to mutate)."""
+
+
+class AuditConfigError(AethensError):
+    """Audit settings are invalid (for example ``jobs`` < 1, or a docker cache with no image id)."""
+
+
+class CacheError(AethensError):
+    """The result cache could not be read or written, or an image fingerprint was unusable."""
+
+
+# --- importers --------------------------------------------------------------------------------
+
+
+class ImporterError(AethensError):
+    """A benchmark record could not be converted into an aethens-task/v1 directory."""

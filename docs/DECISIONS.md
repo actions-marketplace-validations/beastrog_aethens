@@ -50,7 +50,7 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
 - D-011 (B2) The YAML loader rejects duplicate keys (a silently ignored duplicate could hide a field).
 - D-012 (B2) Bench and example tasks use stdlib `unittest` as their verifier, because the default image
   has no pytest and runs have no network.
-- D-013 (B3) Docker run flags (AGENTS.md rule 8, BUILD_PROMPTS B3): `--network none`, `--memory` =
+- D-013 (B3) Docker run flags (AGENTS.md rule 8): `--network none`, `--memory` =
   `--memory-swap` (no swap), `--cpus`, `--pids-limit`, `--read-only`, `--tmpfs /tmp:rw,nosuid,nodev,size=`,
   `--cap-drop ALL`, `--security-opt no-new-privileges`, non-root `--user`, `--pull never`, bind mount of a
   disposable copy at /work. Default limits chosen by the agent (owner may change): 1024 MiB memory,
@@ -83,7 +83,7 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
   for about 1 seed in 16 (observed on flaky-setorder: seeds 0-7 caught 7 of 8, seed 4 missed). This is
   stated in every C002 finding's limits.
 - D-023 (B4) C002 severity: error when the gold both passes and fails across runs; warning when the
-  only difference is timeouts (as in BUILD_PROMPTS B4). Runs: smoke 3, standard 5, deep 10.
+  only difference is timeouts. Runs: smoke 3, standard 5, deep 10.
 - D-024 (B4) Finding ids are `<check>-<task>-<sha256(check|task|subject|title)[:8]>`: stable across runs
   so a repro run can be matched to the original finding.
 - D-025 (B4) Repro commands are `aethens audit <task path> --check <id> --seed <n> --budget <b>`, with
@@ -93,7 +93,7 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
 - D-026 (B4) The bench lives in `bench/tasks/` with `bench/manifest.yaml` (aethens-bench/v1) listing each
   task as `control` or `defective`, and for defective tasks each planted defect's class and the check
   expected to catch it. Bench tasks are excluded from ruff (they contain deliberate defects).
-- D-027 (B5) C003 severity and confidence follow BUILD_PROMPTS B5: error + confirmed for `human` and
+- D-027 (B5) C003 severity and confidence: error + confirmed for `human` and
   `oracle` labels, warning + needs-review for `llm-unreviewed`. A valid candidate that times out counts
   as rejected (the evidence shows `timed_out`).
 - D-028 (B5) C004 operators: compare-boundary (< <=, > >=), compare-negate, binop-swap (+ -, * /, // *,
@@ -364,4 +364,113 @@ CI installs uv with `pip install uv==0.13.7` instead of a third-party setup acti
   error and does not also get a score of 0. A timeout does not claim a score. Report
   schema stays aethens-report/v2. Isolation flags are unchanged. This adds a coverage
   entry on tasks whose starter fails; it does not change precision or recall.
+- D-066 (performance, owner-requested) Task-level parallelism. `aethens audit --jobs N` runs N
+  tasks at once in a thread pool. The CLI default is `min(os.cpu_count() or 1, 4)`, the same cap
+  the bench uses (D-035): each task may start a 1 GiB container, so the default stays small.
+  `run_audit`'s default stays `jobs=1` so the bench's own pool does not become a second pool.
+  Findings, coverage and `task_ids` stay in input order (load order is path order), then check
+  order. Threads, not processes: the wait is on the runner, and each `run` already has its own
+  work directory and container name or process group. Check instances are shared; `run` must not
+  mutate `self` (true of C001–C007). Docker argv, limits, severities, thresholds and the report
+  schema are not touched.
+- D-067 (performance, owner-requested) Content-addressed per-task result cache. The key is
+  sha256 of canonical JSON: `__version__`, a sha256 of the installed `aethens/**/*.py` (because
+  `__version__` is still `0.1.0.dev0` across behaviour changes), budget, seed, `unsafe_local`,
+  runner mode, the checks in order with `Check.cache_config()` (C004 records `filter_equivalent`),
+  an environment fingerprint, and a hash of the task tree (sorted relative path, kind, mode,
+  contents; symlink link text; not mtime). Docker fingerprint is
+  `id=<docker image inspect Id>;repo=<sorted RepoDigests>`. Verified on Docker 28.5.2 that these
+  differ for a pulled `python:3.12-slim` (id `sha256:d497f3e5689c…`, repo digest
+  `sha256:191083cdf6c7…`). Both are stored: a local build has no repo digest, and a republish
+  changes the repo digest. Not verified on Podman or Docker Desktop. `--unsafe-local` does not
+  execute the image; its fingerprint is runner mode, platform, machine and `sys.version`, so a
+  Docker entry is never reused. `--cache-dir` overrides `$XDG_CACHE_HOME/aethens` or
+  `~/.cache/aethens`. `--no-cache` neither reads nor writes, and cannot be combined with
+  `--cache-dir`. The on-disk schema `aethens-cache/v1` is internal. A corrupt entry is a miss and
+  is overwritten. Repro strings are recomputed on a hit (they contain the cwd-relative path).
+  No new dependency. `make bench` does not use the cache, so the gate always re-executes.
+- D-068 (performance, owner-requested) Resume is the cache, not a second format. An entry is
+  written only after every selected check for that task finishes, via a temp file, `fsync` and
+  `os.replace`, mode `0600`. The cache directory must be owned by the current user and not group
+  or world accessible (`0700` when this process creates it); otherwise the cache is refused, so
+  another local user cannot plant an entry. A task that finished before an interrupt stays
+  cached. A task still running when SIGINT or SIGTERM arrives is not cached: a terminal SIGINT
+  goes to the whole process group, `docker run` forwards it, and the verifier's
+  `KeyboardInterrupt` otherwise looks like a real C002 failure and would be served on the next
+  run. Tasks not yet started are cancelled. Tasks already in the pool are allowed to finish
+  their remaining checks, not only the verifier run in progress, so each runner's `finally`
+  still removes its container. There is no cancel channel into a container that has already
+  started, and Docker argv is unchanged. The directory inode is not fsynced: a power loss could
+  drop the last rename; a process kill after `os.replace` returns does not. Report `started_at`
+  and `duration_s` are this command's wall clock. The report does not list cache hits, because
+  that would change `aethens-report/v2`. The CLI prints hit and miss counts on stderr.
+  The key also includes the host Python version and the PyYAML version (D-067), because the
+  loader and the AST checks run on the host even when verifiers run in Docker.
+
+- D-087 (fix to D-065, check semantics: approved by the owner on 2026-12-18, OD4) The equivalence probe compared
+  results with `==`, which is identity for objects without value equality (`re.Match`, plain class
+  instances). A gold returning such objects then "disagreed with itself" on every input where it
+  returned one; those inputs were silently skipped, the remaining "valid" inputs were a biased
+  sample, and the probe declared clearly wrong mutants equivalent. Found while auditing a public
+  benchmark (details stay in audits/private until disclosure, docs/DISCLOSURE.md): golds returning
+  `re.search(...)`, whose "return None" mutants the tests accept, were hidden. Changes: (1) objects of the
+  same type whose `__eq__` is `object.__eq__` are compared by `repr` (two equal matches compare
+  equal; a match vs None still differs); (2) the driver counts inputs on which the gold's two calls
+  differ (`unstable`), and if they are at least 1/10 of the inputs the gold handled, the verdict
+  is inconclusive (the survivor is reported as before D-065) instead of equivalent. The 1/10 ratio
+  is agent-chosen. Effect on the 54 tasks with survivors of that audit (seed 0, standard), against manual
+  verdicts of all 74 unfiltered survivors (16 TP, 41 equivalent, 11 out-of-domain, 6 uncertain):
+  no filter 74 reported (16 TP / 52 FP / 6 uncertain); D-065 14 reported (5 / 4 / 5); D-065 with
+  this fix 17 reported (8 / 4 / 5). No false positive was added; the fix only stops hiding.
+  The remaining 8 hidden TPs differ only on single specific inputs the derivation does not
+  produce (e.g. n = 3, 196, 219, -1, a one-element list); that recall cost is documented in D-065.
+
+## Real-world importers and audits (owner request of 27 Nov 2026: "tested on real open-source benchmarks")
+
+Numbering starts at D-080 to avoid collisions with decisions being written in parallel on other
+branches (D-065 onwards).
+
+- D-080 New package `aethens.importers` and CLI subcommand `aethens import` (MBPP+, HumanEval+,
+  BigCodeBench, SWE-bench). AGENTS.md rule 14 lists "verifiers adapters" as out of scope for v0.1;
+  the owner's request of 27 Nov 2026 to test on real public benchmarks overrides that for these
+  importers (approved by the owner on 2026-12-18, OD2). No new runtime dependency. Importers never run code and never
+  use the network; every written task is re-validated by the loader.
+- D-081 Verifier fidelity: upstream test code is kept verbatim in a separate file and executed by
+  a small generated wrapper that reproduces how the upstream harness combines solution and tests
+  (one namespace for EvalPlus; a `__test__` module, temp cwd, TZ=UTC and OMP_NUM_THREADS=1 for
+  BigCodeBench). Per-input time limits and memory rlimits of the upstream harnesses are not
+  reproduced (one wall-clock timeout per run). Stated in each importer's docstring.
+- D-082 EvalPlus tests import numpy, so they run on a locally built image
+  `aethens-evalplus:py3.12` (python:3.12-slim pinned by digest + numpy 2.1.3), Dockerfile in
+  bench/real/images/evalplus. Network is used only by `docker build`. Chosen over a numpy shim so
+  the EvalPlus `assertion` helpers run unchanged.
+- D-083 SWE-bench runs inside the unchanged sandbox via `aethens.sandbox.swe_harness` (copy of
+  /testbed into the work dir, official eval script with three printed mechanical changes, grading
+  by swebench 5.0.2's vendored parsers and rules). The Docker isolation settings are NOT changed;
+  default limits (1 GiB, 1 CPU, 256 pids) apply. The SWE-bench org export is used because it
+  carries `image`, `eval_script` and `log_parser`; it differs from princeton-nlp/SWE-bench_Verified
+  only in PASS_TO_PASS for 2 of 500 instances. Vendoring swebench 5.0.2 (MIT) was approved on
+  2026-12-18 (OD3): NOTICE kept; instance files are never committed; download scripts stay.
+- D-084 (needs owner decision) Terminal-Bench 2 / Harbor: 0 of 89 tasks can run in the current
+  sandbox (network at test time, root paths). Options: (a) a "harbor" runner profile with
+  dependencies baked at image-build time, writable container layer, root inside the container,
+  still --network none; (b) leave Harbor unsupported. (a) changes the isolation settings and needs
+  the owner's approval. Only the static scan is built; merging the scan is not approval of (a).
+  If (a) is approved it ships in its own PR as an opt-in profile, off by default (selected only
+  per run, never by a task file), and the default sandbox stays unchanged.
+- D-085 Prime Intellect `verifiers` environments: no generic importer (each environment's reward
+  code would have to run in the sandbox with its dependencies). Not built; noted in docs/IDEAS.md.
+- D-086 Real-world audit runner `bench/real/run_real.py` calls the public CLI once per task so
+  every finding's repro command is exactly what a user runs. Results go to `audits/public/<bench>/`
+  (committed: our own reports about public data) and manual verification verdicts to
+  `audits/public/<bench>/verification.json`.
+
+## Owner decisions (roadmap v6)
+
+Recorded as `OD<n> (date): answer`, as ROADMAP.yaml (v6) asks.
+
+- OD2 (2026-12-18): approved D-080, importers in scope. — Ani
+- OD3 (2026-12-18): approved vendoring swebench 5.0.2 (MIT) with NOTICE kept; never commit instance files; keep download scripts. — Ani
+- OD4 (2026-12-18): approved D-087, PR #22. — Ani
+- OD5 (2026-12-18): approved PR #16 (parallel --jobs and resumable cache), after bringing it up to date with main and reviewing the cache key and invalidation rules. — Ani
 
