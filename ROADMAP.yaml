@@ -27,7 +27,7 @@ how_agents_use_this_file:
   - "When you hit an undecided item, write the question, the options and your recommendation under 'Decisions needed' at the top of docs/STATUS.md, then move to the next unblocked milestone in the current phases."
   - "One milestone per branch (feat/<id>-<slug>), tests first, make check green, PR, CI green, squash-merge (AGENTS.md protocol)."
   - "After each milestone, update its status here and in docs/STATUS.md. A fresh session must be able to resume from these two files alone."
-  - "Findings about other people's benchmarks go only to audits/private/ (docs/DISCLOSURE.md). Never contact anyone."
+  - "Unverified findings about other people's benchmarks stay in audits/private/. Confirmed, live-verified true positives follow docs/DISCLOSURE.md. Agents never contact anyone."
 
 owner_decisions:
   - id: OD1
@@ -84,7 +84,7 @@ owner_decisions:
       Approve with this rule. DROP when C001 has an error (the gold fails, or the unsolved starter
       passes). FIX when any other finding is error or warning. KEEP otherwise. Info findings never
       change the verdict.
-    status: OPEN
+    status: DECIDED
   - id: OD8
     question: "Approve two SWE-specific probe changes: (a) patch-hunk probes for golds that are patches, and (b) running the C007 pytest-conftest probe when an imported SWE-style test command invokes pytest, not only when the verifier command itself is pytest?"
     decide_by: "2026-12-27"
@@ -94,7 +94,7 @@ owner_decisions:
       Candidates carry label_source probe-unreviewed, so they produce needs-review findings, never
       confirmed ones. (b) is the conftest.py hook from the same issue, which the current trigger can
       miss when the harness wraps pytest in an eval script.
-    status: OPEN
+    status: DECIDED
   - id: OD9
     question: "Compute budget for SWE-bench Verified audits?"
     decide_by: "2027-01-10"
@@ -125,7 +125,7 @@ owner_decisions:
     decide_by: "2027-01-10"
     blocks: [T7]
     recommendation: "Decide before v0.3.0 so the release notes can state the answers."
-    status: OPEN
+    status: DECIDED
 
 phases:
   - id: Q
@@ -191,7 +191,7 @@ phases:
         description: "Rebase on main after Q4. Keep only numbers that scripts regenerate."
         acceptance:
           - "every number in the doc is produced by reproduce_verdicts.py or the bench scripts"
-          - "any finding about a third-party benchmark that is not yet disclosed stays out of public files and goes to audits/private/"
+          - "any unverified finding about a third-party benchmark stays out of public files and goes to audits/private/"
         status: TODO
       - id: Q6
         title: "Reconcile the release records"
@@ -323,7 +323,7 @@ phases:
           - "a run resumed from the cache produces the same summary as a clean run"
           - "a schema file docs/summary-schema.json and a golden test on the bench"
           - "the summary repeats the limit that a clean result is not a proof that a verifier is sound"
-        status: TODO
+        status: IN_PROGRESS (branch feat/t3-batch-summary; acceptance verified locally; not merged)
       - id: T4
         title: "Generic SWE-style importer with a field map"
         owner: agent
@@ -394,7 +394,7 @@ phases:
           it with the two public entries (Terminal-Bench 2 issue 107, SWE-bench issue 733).
         acceptance:
           - "every number on the page comes from a JSON file produced by a script (AGENTS.md rule 6)"
-          - "the build fails if an entry is not public or its waiting period has not passed (docs/DISCLOSURE.md)"
+          - "the build fails if an entry is not public or lacks a live-verification block (docs/DISCLOSURE.md)"
           - "linked from the site header, the README and the findings page"
         target: "2027-01-11 (the launch post on 2027-01-12 is an owner action in the ops repo)"
         status: IN_PROGRESS (acceptance verified locally; not merged)
@@ -403,9 +403,9 @@ phases:
         owner: both
         depends_on: [T1, T2, T3]
         description: >
-          Run with the summary. Findings go only to audits/private/. The agent drafts per-instance
-          evidence and the private notice. The owner verifies every finding by hand and sends the
-          notice. The Ledger entry goes public only after 2 to 4 weeks (docs/DISCLOSURE.md).
+          Run with the summary. Unverified findings go only to audits/private/. The agent drafts
+          per-instance evidence. The owner verifies every finding by hand. Confirmed, live-verified
+          true positives may be published, then the owner notifies maintainers (docs/DISCLOSURE.md).
         acceptance:
           - "audits/private/swebench-verified/ holds the summary, the evidence and a notice draft"
           - "the owner's verification is recorded per finding (verified, rejected or unsure)"
@@ -470,7 +470,7 @@ phases:
           the machine.
         acceptance:
           - "each page's commands run as written on a clean machine with Docker, recorded in docs/STATUS.md"
-        status: TODO
+        status: IN_PROGRESS (quickstart pages written; commands recorded in docs/STATUS.md)
       - id: X3
         title: "Harbor integration proposal"
         owner: both
@@ -509,7 +509,7 @@ phases:
           pre-pulled images, import, audit, summarize.
         acceptance:
           - "tested with the network disabled for the whole run, with the steps in docs"
-        status: TODO
+        status: DONE
       - id: P3
         title: "Redacted outputs"
         owner: both

@@ -255,6 +255,11 @@ class DockerRunner:
         ]
         for k in sorted(env):
             argv += ["-e", f"{k}={env[k]}"]
+        # Clear the image ENTRYPOINT so the explicit verifier argv runs. Images such as
+        # bigcodebench/bigcodebench-evaluate set ENTRYPOINT to their own evaluator, which
+        # would otherwise intercept the command and crash before tests run. Isolation
+        # flags above are unchanged.
+        argv += ["--entrypoint", ""]
         argv.append(spec.image)
         argv += list(spec.command)
         return argv
@@ -372,7 +377,11 @@ class DockerRunner:
             raise ContainerStartError(
                 f"container for image {spec.image!r} did not start "
                 f"(docker exit {proc.returncode}): {stderr.strip()[-500:]}"
-                + (f" -- try: docker pull {spec.image}" if "No such image" in stderr else "")
+                + (
+                    f" -- try: docker pull {spec.image} (or docker load a saved image)"
+                    if "No such image" in stderr
+                    else ""
+                )
             )
         ran = capped_in_container_seconds(state, running_upper)
         if not timed_out and ran is not None and ran > spec.timeout_s:

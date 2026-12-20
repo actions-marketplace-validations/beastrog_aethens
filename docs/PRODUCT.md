@@ -27,7 +27,9 @@ In the tree now:
 - Checks C001–C007. What each one asks, and what it cannot catch, is the check
   table in the [README](../README.md).
 - Report `aethens-report/v2` as JSON and Markdown
-  ([report-schema.json](report-schema.json)). Exit codes are 0, 1, 2, and 3.
+  ([report-schema.json](report-schema.json)). `--summary-out DIR` also writes
+  `aethens-summary/v1` ([summary-schema.json](summary-schema.json)). Exit codes
+  are 0, 1, 2, and 3.
 - A command-line tool and a composite GitHub Action.
 - A self-authored bench whose precision and recall are generated from
   [`bench/results.json`](../bench/results.json), plus an external HumanEval run
@@ -69,7 +71,8 @@ Task code does not run in the Aethens process. `DockerRunner.build_argv` in
 `--memory` equal to `--memory-swap`, `--cpus`, `--pids-limit`, `--read-only`,
 a size-limited `/tmp` tmpfs, `--cap-drop ALL`, `--security-opt no-new-privileges`,
 a non-root `--user`, `--pull never`, and a bind mount of a disposable copy at
-`/work`. Defaults in `Limits` (`src/aethens/runner/base.py`) are 1024 MiB of
+`/work`, and `--entrypoint ""` so an image ENTRYPOINT cannot intercept the
+verifier command. Defaults in `Limits` (`src/aethens/runner/base.py`) are 1024 MiB of
 memory, 1.0 CPU, 256 pids, 256 MiB of tmpfs, and 64 KiB kept from each output
 stream. The loader's default timeout is 60 seconds, maximum 3600
 (`src/aethens/adapters/task_loader.py`). The runner calls Docker with an
