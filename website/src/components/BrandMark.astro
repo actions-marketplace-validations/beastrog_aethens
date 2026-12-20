@@ -1,0 +1,29 @@
+---
+interface Props {
+  size?: number;
+}
+const { size = 18 } = Astro.props;
+---
+
+<!--
+  Split Gate mark. Path data matches website/public/brand/logo-mark.svg.
+  Fills follow the theme: dark uses #F1F5F9 / #38BDF8, light uses #0F172A / #0284C7.
+-->
+<svg
+  class="brand-mark"
+  width={size}
+  height={size}
+  viewBox="0 0 32 32"
+  role="img"
+  aria-label="Aethens"
+>
+  <title>Aethens — Split Gate</title>
+  <path
+    class="blade-left"
+    d="M 12 3.5 L 20 3.5 L 22.55 11 L 17.81 12.5 L 16 7.176 L 8.75 28.5 L 3.5 28.5 Z"
+  ></path>
+  <path
+    class="blade-right"
+    d="M 23.638 14.2 L 28.5 28.5 L 23.25 28.5 L 18.898 15.7 Z"
+  ></path>
+</svg>

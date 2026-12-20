@@ -28,6 +28,7 @@ Guides and generated records for [Aethens](https://github.com/beastrog/aethens),
 | [report-schema.json](report-schema.json) | The `aethens-report/v2` report schema |
 | [summary-schema.json](summary-schema.json) | The `aethens-summary/v1` batch summary schema |
 | [EXTERNAL_BENCH.md](EXTERNAL_BENCH.md) | External-bench method, ground truth, and generated results (HumanEval / HumanEval+) |
+| [REAL_WORLD_RESULTS.md](REAL_WORLD_RESULTS.md) | Audits of public benchmarks (MBPP+, HumanEval+) with every finding checked by hand; per-check TP/FP tallies |
 | [../bench/external/README.md](../bench/external/README.md) | How to fetch, convert, and rerun the external bench |
 
 ## Run and report it
@@ -44,6 +45,7 @@ Guides and generated records for [Aethens](https://github.com/beastrog/aethens),
 | [DISCLOSURE.md](DISCLOSURE.md) | How findings about other people's benchmarks are handled |
 | [reproduce-findings.md](reproduce-findings.md) | How the two public Terminal-Bench 2 and SWE-bench findings were confirmed |
 | [deepswe-audit.md](deepswe-audit.md) | Confirmed DeepSWE true positives, with image digests and live reward.json results |
+| [swebench-verified-django-10097.md](swebench-verified-django-10097.md) | Confirmed SWE-bench Verified gold-fail on `django__django-10097`, with official harness result, image digest, and root cause |
 | [t1-swebench.md](t1-swebench.md) | T1 opt-in SWE-bench Verified sample: commands, wall times, C007 skip reasons |
 | [tb2-harbor-coverage.md](tb2-harbor-coverage.md) | Static/dry-run coverage of Terminal-Bench 2 under `--profile harbor` |
 | [Ledger](https://beastrog.github.io/aethens/ledger/) | Generated public record of confirmed, live-verified benchmark audits |

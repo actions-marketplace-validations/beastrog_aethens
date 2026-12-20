@@ -1,0 +1,103 @@
+---
+import Page from "../layouts/Page.astro";
+import {
+  DOMAIN_LIVE,
+  contactEmail,
+  discussionsUrl,
+  findings,
+  securityModelUrl,
+  siteUrl,
+} from "../config/site";
+const base = import.meta.env.BASE_URL;
+---
+
+<Page
+  title="Audits — Aethens"
+  description="What an Aethens audit covers, that it can run entirely on your own machines, and how to get in touch. No LLMs, no network for task code, no telemetry."
+>
+  <section class="band aethens-blueprint">
+    <div class="rail page-head">
+      <p class="kicker"><span class="kicker-dot" aria-hidden="true"></span>Audits · aethens-task/v1</p>
+      <h1 class="page-h1">Ask for an audit of a verifier you already run.</h1>
+      <p class="page-sub">
+        An audit runs a task’s verifier against solutions it should accept and solutions it should
+        reject, and shows the evidence. A finding is what was executed, what came back, and a
+        command that repeats it. A clean report is not a proof that a verifier is sound.
+      </p>
+    </div>
+  </section>
+  <section class="band">
+    <div class="rail spec-layout">
+      <nav class="spec-toc" aria-label="Audit sections">
+        <p class="kicker" style="margin-bottom:12px;">On this page</p>
+        <div class="footer-links">
+          <a href="#covers">What an audit covers</a>
+          <a href="#local">Local execution</a>
+          <a href="#contact">How to get in touch</a>
+        </div>
+      </nav>
+      <div class="spec-body">
+        <h2 id="covers" class="sec-h2">What an audit covers</h2>
+        <ul class="mt-4 list-disc pl-5 space-y-2" style="color:var(--ink-secondary);">
+          <li>Checks C001–C007: gold sanity, flakiness, labelled candidates, mutation probes, test order and isolation, over-specified tests, and reward-hacking probes.</li>
+          <li>Python tasks in the <code>aethens-task/v1</code> format, including tasks written by <code>aethens import</code> from <code>mbppplus</code>, <code>humanevalplus</code>, <code>bigcodebench</code>, <code>swebench</code>, or <code>swe-jsonl --map</code>.</li>
+          <li>A report with the checks run, the budget, the tool version, and a one-line repro command for each finding.</li>
+        </ul>
+        <p class="page-sub">
+          Check limits:{' '}
+          <a class="prose-link" href={`${base}docs/checks/`}>C001–C007</a>.
+          Published findings:{' '}
+          <a class="prose-link" href={findings.terminalBench2.href}>{findings.terminalBench2.issueLabel}</a>,
+          {' '}
+          <a class="prose-link" href={findings.sweBench.href}>{findings.sweBench.issueLabel}</a>,
+          {' '}
+          <a class="prose-link" href={findings.deepSwe.href}>{findings.deepSwe.issueLabel}</a>,
+          {' '}
+          <a class="prose-link" href={findings.django10097.href}>{findings.django10097.issueLabel}</a>,
+          {' '}and{' '}
+          <a class="prose-link" href={findings.mbppplus.href}>{findings.mbppplus.issueLabel}</a>.
+        </p>
+
+        <h2 id="local" class="sec-h2" style="margin-top:36px;">It can run entirely on your own machines</h2>
+        <p class="page-sub">
+          Aethens is a local CLI and a GitHub Action. An audit can run entirely on the machines you
+          already control. There is no hosted service.
+        </p>
+        <p class="page-sub">No LLMs, no network access for task code, no telemetry.</p>
+        <p class="page-sub">
+          A local <code>aethens audit</code> does not send the task, the report, or a telemetry
+          event anywhere. <code>src/</code> does not call an HTTP library. The audit container
+          is <code>--network none</code>, and the run is <code>--pull never</code>.
+          The <code>docker</code> CLI talks to the local daemon.
+        </p>
+        <p class="page-sub">
+          Task code does not run in the Aethens process. The data-handling statements on this page match{' '}
+          <a class="prose-link" href={securityModelUrl}>docs/SECURITY_MODEL.md</a>.
+        </p>
+
+        <h2 id="contact" class="sec-h2" style="margin-top:36px;">How to get in touch</h2>
+        <p class="page-sub">
+          {DOMAIN_LIVE ? (
+            <>
+              Write to{' '}
+              <a class="prose-link" href={`mailto:${contactEmail}`}>{contactEmail}</a>
+              {' '}or open a{' '}
+              <a class="prose-link" href={discussionsUrl}>GitHub Discussion</a>.
+            </>
+          ) : (
+            <>
+              Open a{' '}
+              <a class="prose-link" href={discussionsUrl}>GitHub Discussion</a>.
+              The audit mailbox is published after the custom domain and email are registered.
+            </>
+          )}
+        </p>
+        <p class="page-sub" style="font-size:13px;color:var(--ink-muted);">
+          Site URL used on this page: {siteUrl}. Unverified findings about other people’s
+          benchmarks stay private. Confirmed, live-verified findings follow{' '}
+          <a class="prose-link" href="https://github.com/beastrog/aethens/blob/main/docs/DISCLOSURE.md">docs/DISCLOSURE.md</a>.
+        </p>
+      </div>
+    </div>
+  </section>
+</Page>
