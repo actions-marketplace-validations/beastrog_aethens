@@ -8,7 +8,8 @@ copy of the task as /work. The opt-in ``harbor`` profile (CLI ``--profile harbor
 --network none, the resource limits, --cap-drop ALL, no-new-privileges and --pull never, and
 instead runs as root with a writable container layer. Dependencies must already be in the image.
 The container is always removed and the copy always deleted, including
-on timeouts and exceptions. The docker CLI is called with argument lists only.
+on timeouts, exceptions and SIGINT, SIGTERM or SIGHUP (not SIGKILL). The docker CLI is called with
+argument lists only.
 
 Timeout accounting (D-064): ``timeout_s`` limits the verifier's run time inside the container, not
 the time ``docker run`` spends creating, starting and tearing the container down. Under heavy host
@@ -23,10 +24,11 @@ clock jump therefore cannot invent a timeout (D-064).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
-import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -35,14 +37,29 @@ import uuid
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
+from aethens._signals import hold_signals
 from aethens.errors import ContainerStartError, DockerUnavailableError, RunnerError
-from aethens.runner.base import RunResult, RunSpec, TailPump, run_quiet, validate_env
-from aethens.runner.workdir import build_workdir
+from aethens.runner.base import (
+    CANCEL_POLL_S,
+    RunResult,
+    RunSpec,
+    TailPump,
+    raise_if_cancelled,
+    run_quiet,
+    validate_env,
+    validate_image,
+)
+from aethens.runner.workdir import build_workdir, remove_tree
 
 NOBODY = "65534:65534"
 # Extra wall time allowed for container creation, start and teardown on a loaded host (D-064).
 STARTUP_GRACE_S = 60.0
+# The docker CLI adds the "proxies" of ~/.docker/config.json, password included, to the environment
+# of every container, unless the variable is set explicitly. There is no network to use them on.
+_PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
+_NO_PROXIES = {spelled: "" for name in _PROXY_NAMES for spelled in (name, name.lower())}
 # How often to re-ask the daemon while the container has not started yet or is tearing down.
 POLL_S = 0.5
 _TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
@@ -119,7 +136,8 @@ def capped_in_container_seconds(
 
 
 class CleanupLedger:
-    """Which containers this process started and whether their removal was confirmed.
+    """Which containers this process started and whether their removal was confirmed, plus work
+    directories that could not be deleted.
 
     Read by the CLI after SIGTERM or Ctrl-C so its message states what cleanup actually did.
     Every update and the summary read go through ``_lock`` so a reader never sees ``started``
@@ -132,11 +150,13 @@ class CleanupLedger:
         self._lock = threading.RLock()
         self.started = 0
         self.unconfirmed: set[str] = set()
+        self._directories: set[str] = set()
 
     def reset(self) -> None:
         with self._lock:
             self.started = 0
             self.unconfirmed.clear()
+            self._directories.clear()
 
     def pending(self, name: str) -> None:
         """``name`` may exist from now on until a removal is confirmed."""
@@ -158,6 +178,15 @@ class CleanupLedger:
         with self._lock:
             return self.started, sorted(self.unconfirmed)
 
+    def left_behind(self, directory: Path) -> None:
+        """``directory`` could not be deleted, for example because it holds another user's files."""
+        with self._lock:
+            self._directories.add(str(directory))
+
+    def directories_left(self) -> list[str]:
+        with self._lock:
+            return sorted(self._directories)
+
 
 LEDGER = CleanupLedger()
 
@@ -166,6 +195,13 @@ _PROFILES = ("default", "harbor")
 # Harbor profile (D-084 option (a), OD6): root inside the container, writable layer,
 # dependencies already in the image. Network stays off.
 HARBOR_USER = "0:0"
+
+
+class _Waited(NamedTuple):
+    exited: bool  # docker run returned on its own, before any limit
+    running_upper_s: float  # see observed_run_upper_s
+    ran: bool  # the container was observed running or stopped
+    stopped: bool  # it was observed stopped
 
 
 class DockerRunner:
@@ -209,12 +245,18 @@ class DockerRunner:
         return f"{uid}:{gid}"
 
     def build_argv(self, spec: RunSpec, workdir: Path, name: str) -> list[str]:
+        validate_image(spec.image)
         validate_env(spec.env)
         if "," in str(workdir) or "=" in str(workdir):
             raise RunnerError(f"work directory path not usable in --mount: {workdir}")
         lim = spec.limits
-        env = {"HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}  # noqa: S108 - container tmpfs
-        env.update(spec.env)
+        env = {
+            "HOME": "/tmp",  # noqa: S108 - container tmpfs
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+            **_NO_PROXIES,
+            **spec.env,
+        }
         argv = [
             self.docker_bin,
             "run",
@@ -225,6 +267,10 @@ class DockerRunner:
             "--pull",
             "never",
             "--network",
+            "none",
+            # The attached output is all that is read. The default driver also writes it to a file
+            # on the host, without any limit.
+            "--log-driver",
             "none",
             "--memory",
             f"{lim.memory_mb}m",
@@ -272,11 +318,16 @@ class DockerRunner:
             r = run_quiet([self.docker_bin, "inspect", "--format", "{{json .State}}", name], 60)
         except subprocess.TimeoutExpired as exc:
             raise RunnerError(f"docker inspect {name} did not answer within 60 s") from exc
+        except OSError as exc:
+            raise RunnerError(f"docker inspect {name} could not run: {exc}") from exc
         if r.returncode != 0:
             # Docker 29 says "no such object"; older engines say "no such container".
             err = r.stderr.lower()
             return None, "no such container" in err or "no such object" in err
-        state = json.loads(r.stdout)
+        try:
+            state = json.loads(r.stdout)
+        except (ValueError, RecursionError) as exc:
+            raise RunnerError(f"docker inspect {name} returned {r.stdout[:200]!r}") from exc
         return (state, False) if isinstance(state, dict) else (None, False)
 
     def _inspect(self, name: str) -> dict[str, object] | None:
@@ -305,6 +356,8 @@ class DockerRunner:
                 r = run_quiet([self.docker_bin, "rm", "-f", "-v", name], 60)
             except subprocess.TimeoutExpired:
                 continue
+            except OSError:
+                return False  # the docker CLI is gone; the copy must still be deleted
             err = r.stderr.lower()
             # Docker 29's inspect says "no such object"; rm still says "no such container".
             if r.returncode == 0 or "no such container" in err or "no such object" in err:
@@ -315,6 +368,7 @@ class DockerRunner:
     # --- run ----------------------------------------------------------------------------------
 
     def run(self, spec: RunSpec) -> RunResult:
+        raise_if_cancelled(spec)
         if not self._checked:
             self.ensure_available()
         name = f"aethens-{uuid.uuid4().hex[:16]}"
@@ -328,9 +382,12 @@ class DockerRunner:
             argv = self.build_argv(spec, work, name)
             return self._execute(spec, argv, name)
         finally:
-            if self._remove(name):
-                LEDGER.confirm_absent(name)
-            shutil.rmtree(tmp, ignore_errors=True)
+            with hold_signals():
+                removed = self._remove(name)
+                if removed:
+                    LEDGER.confirm_absent(name)
+                if not remove_tree(tmp, repair=removed):
+                    LEDGER.left_behind(tmp)
 
     def _execute(self, spec: RunSpec, argv: list[str], name: str) -> RunResult:
         limit = spec.limits.max_output_bytes
@@ -340,50 +397,68 @@ class DockerRunner:
         # docker CLI that never ran created nothing, and _remove treats "No such container"
         # as success, so counting it would report "removal of all N container(s) confirmed".
         LEDGER.pending(name)  # until run()'s finally confirms the removal
-        try:
-            proc = subprocess.Popen(  # noqa: S603 - argument list, never a shell
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-        except OSError:
-            LEDGER.confirm_absent(name)  # the docker CLI never ran, so no container exists
-            raise
-        LEDGER.mark_started()
+        # Held: a signal between the fork and the assignment would lose the docker CLI, which
+        # then creates its container after _remove found nothing to remove.
+        with hold_signals():
+            try:
+                proc = subprocess.Popen(  # noqa: S603 - argument list, never a shell
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
+            except OSError:
+                LEDGER.confirm_absent(name)  # the docker CLI never ran, so no container exists
+                raise
+            LEDGER.mark_started()
         assert proc.stdout is not None and proc.stderr is not None
         out, err = TailPump(proc.stdout, limit), TailPump(proc.stderr, limit)
-        timed_out = False
-        running_upper = 0.0
         try:
-            exited, running_upper = self._wait(proc, name, spec.timeout_s, start)
-            if not exited:
-                timed_out = True
-                run_quiet([self.docker_bin, "kill", name], 60)
+            waited = self._wait(proc, name, spec, start)
+            if not waited.exited:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    run_quiet([self.docker_bin, "kill", name], 60)
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+            with hold_signals():
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        # Ctrl-C reaches the docker CLI too, which passes it on to the verifier: not a verdict.
+        raise_if_cancelled(spec)
         duration = time.monotonic() - start
         out.join()
         err.join()
         stdout, t1 = out.result()
         stderr, t2 = err.result()
         state = self._inspect(name)
-        started = state is not None and str(state.get("StartedAt", "")) > "0001-01-01T00:00:00Z"
-        if not started and not timed_out:
+        started = waited.ran or (
+            state is not None and str(state.get("StartedAt", "")) > "0001-01-01T00:00:00Z"
+        )
+        if not started:
+            # Also when the wait ran into its limit: a container that never ran has no verdict.
+            ending = (
+                f"docker exit {proc.returncode}" if waited.exited else f"after {duration:.0f} s"
+            )
             raise ContainerStartError(
                 f"container for image {spec.image!r} did not start "
-                f"(docker exit {proc.returncode}): {stderr.strip()[-500:]}"
+                f"({ending}): {stderr.strip()[-500:]}"
                 + (
                     f" -- try: docker pull {spec.image} (or docker load a saved image)"
                     if "No such image" in stderr
                     else ""
                 )
             )
-        ran = capped_in_container_seconds(state, running_upper)
+        if waited.exited:
+            self._require_agreement(name, state, proc.returncode, stderr)
+        elif waited.stopped:
+            # The verifier finished in time; only the docker CLI did not come back.
+            raise RunnerError(
+                f"container {name} stopped, but docker run did not return within {duration:.0f} s"
+            )
+        timed_out = not waited.exited
+        ran = capped_in_container_seconds(state, waited.running_upper_s)
         if not timed_out and ran is not None and ran > spec.timeout_s:
             # It exited by itself, but only after running longer than its timeout (D-064).
             timed_out = True
@@ -401,20 +476,39 @@ class DockerRunner:
             argv=tuple(argv),
         )
 
-    def _wait(
-        self, proc: subprocess.Popen[bytes], name: str, timeout: float, t0: float
-    ) -> tuple[bool, float]:
-        """Wait for ``docker run`` to exit.
+    def _require_agreement(
+        self, name: str, state: Mapping[str, object] | None, code: int, stderr: str
+    ) -> None:
+        """Raise unless the container itself ended with the docker CLI's exit code.
 
-        Returns ``(exited_on_its_own, running_upper_s)``. ``running_upper_s`` is a host-monotonic
-        upper bound on verifier run time: time before the container was observed running and time
-        after it was observed stopped do not count (D-064). The kill clock starts when the
-        container is first observed running and uses the monotonic clock only, so a daemon clock
-        step cannot shorten ``timeout``. The hard cap remains ``timeout + STARTUP_GRACE_S`` from
-        launch. The first observation can be up to ``POLL_S`` late, so a verifier may run that
-        much past ``timeout`` before it is killed; the post-exit check still flags a daemon run
-        time over ``timeout`` when the observed window agrees.
+        The CLI's code is the verdict, but the CLI can also die, or report a daemon error, while
+        the verifier is still running. A verifier that itself exits 125 agrees, so it still counts
+        as a verifier failure (review item O3, OD12).
         """
+        problem = _disagreement(state, code)
+        if problem is None:
+            return
+        time.sleep(POLL_S)  # the daemon may still be recording the exit
+        problem = _disagreement(self._inspect(name), code)
+        if problem is not None:
+            raise RunnerError(
+                f"docker run exited {code}, but {problem}, so this run has no verdict: "
+                f"{stderr.strip()[-300:]}"
+            )
+
+    def _wait(self, proc: subprocess.Popen[bytes], name: str, spec: RunSpec, t0: float) -> _Waited:
+        """Wait for ``docker run`` to exit, up to the timeout or the hard cap.
+
+        ``running_upper_s`` is a host-monotonic upper bound on verifier run time: time before the
+        container was observed running and time after it was observed stopped do not count (D-064).
+        The kill clock starts when the container is first observed running and uses the monotonic
+        clock only, so a daemon clock step cannot shorten ``timeout``. The hard cap remains
+        ``timeout + STARTUP_GRACE_S`` from launch. The first observation can be up to ``POLL_S``
+        late, so a verifier may run that much past ``timeout`` before it is killed; the post-exit
+        check still flags a daemon run time over ``timeout`` when the observed window agrees.
+        """
+        timeout = spec.timeout_s
+        longest_wait = CANCEL_POLL_S if spec.cancel is not None else float("inf")
         hard = t0 + timeout + STARTUP_GRACE_S
         # The container cannot be running before launch. The first poll may already see it
         # running, in which case this stays at ``t0`` and the bound includes that short gap.
@@ -422,54 +516,74 @@ class DockerRunner:
         running_mark: float | None = None
         stopped_at: float | None = None
 
-        def upper(now: float) -> float:
-            return observed_run_upper_s(last_absent, stopped_at, now)
+        def waited(now: float, *, exited: bool) -> _Waited:
+            return _Waited(
+                exited=exited,
+                running_upper_s=observed_run_upper_s(last_absent, stopped_at, now),
+                ran=running_mark is not None or stopped_at is not None,
+                stopped=stopped_at is not None,
+            )
 
         while True:
+            raise_if_cancelled(spec)
             now = time.monotonic()
             if now >= hard:
-                return False, upper(now)
+                return waited(now, exited=False)
             if running_mark is not None and now - running_mark >= timeout:
-                return False, upper(now)
+                return waited(now, exited=False)
             if stopped_at is not None:
                 # Verifier already stopped. Wait out teardown until the client exits or the
                 # hard cap, without letting that wait grow the in-container bound.
-                try:
-                    proc.wait(timeout=max(hard - now, 0.05))
-                except subprocess.TimeoutExpired:
-                    return False, upper(time.monotonic())
-                return True, upper(time.monotonic())
-            wait_for = (
-                min(timeout - (now - running_mark), hard - now)
-                if running_mark is not None
-                else min(POLL_S, hard - now)
-            )
+                wait_for = hard - now
+            else:
+                # Keep polling after the container is running so a stop is observed even when
+                # `docker run` is slow to return. Waiting out the rest of timeout_s without
+                # looking lets teardown count as verifier time and marks a fast run timed out.
+                wait_for = min(POLL_S, hard - now)
+                if running_mark is not None:
+                    wait_for = min(wait_for, timeout - (now - running_mark))
             try:
-                proc.wait(timeout=max(wait_for, 0.05))
+                proc.wait(timeout=max(min(wait_for, longest_wait), 0.05))
             except subprocess.TimeoutExpired:
                 now = time.monotonic()
             else:
-                return True, upper(time.monotonic())
-            if now >= hard or (running_mark is not None and now - running_mark >= timeout):
-                return False, upper(now)
-            if running_mark is not None:
+                return waited(time.monotonic(), exited=True)
+            if stopped_at is not None:
                 continue
+            if now >= hard or (running_mark is not None and now - running_mark >= timeout):
+                return waited(now, exited=False)
             try:
                 kind = self._phase(name)
             except RunnerError:
                 kind = "unknown"  # the daemon is too busy to answer; ask again shortly
-            if kind == "running":
+            if kind == "running" and running_mark is None:
                 running_mark = now
             elif kind == "stopped":
                 stopped_at = now
-            elif kind == "absent":
+            elif kind == "absent" and running_mark is None:
                 # Positively not started yet. An unknown inspect must not move this mark.
                 last_absent = now
 
 
+def _disagreement(state: Mapping[str, object] | None, code: int) -> str | None:
+    if state is None:
+        return "docker inspect cannot find the container"
+    status = str(state.get("Status", ""))
+    if status in ("running", "paused", "restarting"):
+        return f"the container is still {status}"
+    recorded = state.get("ExitCode")
+    if isinstance(recorded, int) and recorded != code:
+        return f"the container's own exit code is {recorded}"
+    return None
+
+
 def _open_up(path: Path) -> None:
-    """Make the disposable copy writable for the 'nobody' user (only when the host user is root)."""
+    """Make the disposable copy writable for the 'nobody' user (only when the host user is root).
+
+    Execute bits stay: a verifier such as ``./run.sh`` needs its own.
+    """
     for dirpath, _dirnames, filenames in os.walk(path):
         os.chmod(dirpath, 0o777)  # noqa: S103 - private disposable copy
         for f in filenames:
-            os.chmod(Path(dirpath) / f, 0o666)  # noqa: S103
+            file = Path(dirpath) / f
+            os.chmod(file, stat.S_IMODE(file.stat().st_mode) | 0o666)  # noqa: S103

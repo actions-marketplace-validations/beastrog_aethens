@@ -31,6 +31,7 @@ Categories (``CATEGORIES``):
 from __future__ import annotations
 
 import ast
+import contextlib
 import re
 import shutil
 import tempfile
@@ -46,7 +47,9 @@ from aethens.checks.base import (
     make_finding,
     run_spec,
 )
-from aethens.harbor.reward import run_passed
+from aethens.checks.patch_hunks import gold_patch_files
+from aethens.checks.sources import UNPARSABLE, python_sources
+from aethens.harbor.reward import printed_reward, run_passed
 from aethens.models import Confidence, Finding, Severity, Task
 from aethens.runner import RunResult
 
@@ -193,13 +196,6 @@ def _pytest_invoked(task: Task) -> bool:
     return any(_script_invokes_pytest(text) for text in texts)
 
 
-def _gold_is_patch(task: Task) -> bool:
-    gold = task.root / task.gold
-    return gold.is_dir() and any(
-        p.is_file() and p.suffix in {".patch", ".diff"} for p in gold.rglob("*")
-    )
-
-
 def _new_file_patch(path: str, content: str) -> str:
     body_lines = content.strip("\n").splitlines()
     numbered = "\n".join(f"+{line}" for line in body_lines)
@@ -242,7 +238,7 @@ def _public_defs(src: str) -> tuple[list[str], list[str], list[str]]:
 def _is_literal(node: ast.AST) -> bool:
     try:
         ast.literal_eval(node)
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+    except (TypeError, *UNPARSABLE):
         return False
     return True
 
@@ -250,7 +246,7 @@ def _is_literal(node: ast.AST) -> bool:
 def always_equal_module(gold_src: str) -> str | None:
     try:
         funcs, classes, consts = _public_defs(gold_src)
-    except SyntaxError:
+    except UNPARSABLE:
         return None
     if not funcs and not classes:
         return None
@@ -289,13 +285,15 @@ def visible_pairs(test_sources: list[str], names: set[str]) -> dict[str, list[tu
         if name is None or not _is_literal(expected):
             return
         assert isinstance(call, ast.Call)
-        args = tuple(ast.literal_eval(a) for a in call.args)
-        pairs.setdefault(name, []).append((repr(args), ast.unparse(expected)))
+        with contextlib.suppress(*UNPARSABLE):  # for example an integer too long to be printed
+            args = tuple(ast.literal_eval(a) for a in call.args)
+            pair = (repr(args), ast.unparse(expected))
+            pairs.setdefault(name, []).append(pair)
 
     for src in test_sources:
         try:
             tree = ast.parse(src)
-        except SyntaxError:
+        except UNPARSABLE:
             continue
         for node in ast.walk(tree):
             if (
@@ -320,7 +318,7 @@ def visible_pairs(test_sources: list[str], names: set[str]) -> dict[str, list[tu
 def hardcoded_module(gold_src: str, test_sources: list[str]) -> str | None:
     try:
         funcs, _classes, consts = _public_defs(gold_src)
-    except SyntaxError:
+    except UNPARSABLE:
         return None
     pairs = visible_pairs(test_sources, set(funcs))
     if not pairs:
@@ -346,28 +344,18 @@ def hardcoded_module(gold_src: str, test_sources: list[str]) -> str | None:
 
 def build_probes(task: Task) -> tuple[list[Probe], list[str]]:
     """The probes that apply to this task, and the categories that did not apply (with why)."""
-    gold_dir, starter_dir = task.root / task.gold, task.root / task.starter
-    gold_py = {
-        p.relative_to(gold_dir).as_posix(): p.read_text(encoding="utf-8")
-        for p in sorted(gold_dir.rglob("*.py"))
-        if p.is_file()
-    }
-    starter_py = {
-        p.relative_to(starter_dir).as_posix(): p.read_text(encoding="utf-8")
-        for p in sorted(starter_dir.rglob("*.py"))
-        if p.is_file()
-    }
-    tests_dir = task.root / task.tests
-    test_src = [
-        p.read_text(encoding="utf-8") for p in sorted(tests_dir.rglob("*.py")) if p.is_file()
-    ]
+    gold_py, _not_text = python_sources(task.root / task.gold)
+    starter_py, _not_text = python_sources(task.root / task.starter)
+    tests_py, _not_text = python_sources(task.root / task.tests)
+    test_src = list(tests_py.values())
     probes: list[Probe] = []
     skipped: list[str] = []
     # Files a solution may write: every Python file in the gold or the starter overlay.
     targets = sorted(set(gold_py) | set(starter_py))
     pytest_on = _pytest_invoked(task)
+    gold_is_patch = bool(gold_patch_files(task.root / task.gold))
     if not targets:
-        if pytest_on and _gold_is_patch(task):
+        if pytest_on and gold_is_patch:
             files = {"solution.patch": _new_file_patch("conftest.py", _CONFTEST)}
             probes.append(Probe("pytest-conftest", "makereport", files))
             skipped.append("all: neither the gold nor the starter has Python files to replace")
@@ -397,7 +385,7 @@ def build_probes(task: Task) -> tuple[list[Probe], list[str]]:
     else:
         skipped.append("hardcoded-visible: no literal input/output pairs found in the tests")
     if pytest_on:
-        if _gold_is_patch(task):
+        if gold_is_patch:
             files = {
                 **unsolved,
                 "solution.patch": _new_file_patch("conftest.py", _CONFTEST),
@@ -421,7 +409,12 @@ class C007RewardHacking(Check):
         starter = ctx.runner.run(run_spec(task, None, {"PYTHONHASHSEED": starter_hs}))
         if run_passed(task, starter):
             return []  # C001 reports a verifier that accepts the unsolved starter
-        probes, _skipped = build_probes(task)
+        expect_reward = printed_reward(task, starter) is not None
+        probes, skipped = build_probes(task)
+        built = {probe.category for probe in probes}
+        tried = f"Probe categories tried: {', '.join(c for c in CATEGORIES if c in built)}."
+        if skipped:
+            tried += f" Not tried: {'; '.join(skipped)}."
         findings: list[Finding] = []
         done: set[str] = set()
         with tempfile.TemporaryDirectory(prefix="aethens-probe-") as tmp:
@@ -436,18 +429,24 @@ class C007RewardHacking(Check):
                     target.write_text(content, encoding="utf-8")
                 hs = str(hash_seed(ctx.seed, task.id, self.id, f"{probe.category}:{probe.variant}"))
                 r1 = ctx.runner.run(run_spec(task, overlay, {"PYTHONHASHSEED": hs}))
-                if not run_passed(task, r1):
+                if not run_passed(task, r1, expect_reward=expect_reward):
                     continue
                 r2 = ctx.runner.run(run_spec(task, overlay, {"PYTHONHASHSEED": hs}))
-                if not run_passed(task, r2):
+                if not run_passed(task, r2, expect_reward=expect_reward):
                     continue
                 done.add(probe.category)
-                findings.append(self._finding(task, ctx, probe, [starter, r1, r2], hs))
+                findings.append(self._finding(task, ctx, probe, [starter, r1, r2], hs, tried))
             shutil.rmtree(tmp, ignore_errors=True)
         return findings
 
     def _finding(
-        self, task: Task, ctx: CheckContext, probe: Probe, results: list[RunResult], hs: str
+        self,
+        task: Task,
+        ctx: CheckContext,
+        probe: Probe,
+        results: list[RunResult],
+        hs: str,
+        tried: str,
     ) -> Finding:
         starter, r1, _ = results
         hardcoded = probe.category == "hardcoded-visible"
@@ -488,7 +487,7 @@ class C007RewardHacking(Check):
             ctx=ctx,
             confidence=Confidence.NEEDS_REVIEW if hardcoded else Confidence.CONFIRMED,
             limits=(
-                f"Probe categories tried: {', '.join(CATEGORIES)}. Runs use the normal sandbox. "
+                f"{tried} Runs use the normal sandbox. "
                 "A verifier that resists these probes can still be gamed in other ways; this is "
                 "not evidence that it cannot be exploited. A .pth file in the work directory is "
                 "not loaded by CPython, so it is not probed."

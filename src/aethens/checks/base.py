@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shlex
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
+from aethens.harbor.loader import is_harbor_only
 from aethens.models import Budget, Confidence, Coverage, Evidence, Finding, Severity, Task
 from aethens.runner import Runner, RunResult, RunSpec
 
@@ -22,6 +24,7 @@ class CheckContext:
     budget: Budget
     unsafe_local: bool = False
     profile: str = "default"
+    max_file_bytes: int | None = None  # the limit the tasks were loaded with, if not the default
 
 
 class Check(ABC):
@@ -32,6 +35,16 @@ class Check(ABC):
 
     @abstractmethod
     def run(self, task: Task, ctx: CheckContext) -> list[Finding]: ...
+
+    def unsupported(self, task: Task) -> str | None:
+        """Why this check can say nothing about ``task``, or None when it can.
+
+        The default is for checks that run the verifier. A Harbor directory has none they can run:
+        its paths and tools exist in its own image only, so every run would fail for that reason.
+        """
+        if is_harbor_only(task.root):
+            return "it is a Harbor directory without a task.yaml, and those get C008 only"
+        return None
 
     def cache_config(self) -> dict[str, str]:
         """Settings that change this check's results, included in the result-cache key.
@@ -51,8 +64,27 @@ class Check(ABC):
 
 def hash_seed(seed: int, task_id: str, check_id: str, salt: int | str) -> int:
     """Deterministic PYTHONHASHSEED value (0..2**32-1) for one run."""
-    digest = hashlib.sha256(f"{seed}|{task_id}|{check_id}|{salt}".encode()).digest()
-    return int.from_bytes(digest[:4], "big")
+    return int(_sha256(f"{seed}|{task_id}|{check_id}|{salt}")[:8], 16)
+
+
+def _sha256(text: str) -> str:
+    """In hex. A file name that is not UTF-8 has lone surrogates, which strict UTF-8 refuses."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def marked_json(stdout: str, marker: str) -> dict[str, object] | None:
+    """The JSON object after the last ``marker`` in the output of a driver, or None.
+
+    The code under audit writes to the same stream, so there can be anything after the marker.
+    """
+    _before, found, rest = stdout.rpartition(marker)
+    if not found:
+        return None
+    try:
+        data = json.loads(rest.partition("\n")[0])
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def run_spec(task: Task, overlay: Path | None, env: dict[str, str]) -> RunSpec:
@@ -104,9 +136,10 @@ def display_path(task: Task) -> str:
     """Task path for repro commands: relative to the working directory when inside it."""
     cwd = Path(os.getcwd()).resolve()
     try:
-        return task.root.relative_to(cwd).as_posix() or "."
+        shown = task.root.relative_to(cwd).as_posix() or "."
     except ValueError:
         return task.root.as_posix()
+    return f"./{shown}" if shown.startswith("-") else shown  # not an option
 
 
 def repro(task: Task, check_id: str, ctx: CheckContext) -> str:
@@ -125,6 +158,8 @@ def repro(task: Task, check_id: str, ctx: CheckContext) -> str:
         parts.append("--unsafe-local")
     if ctx.profile == "harbor":
         parts += ["--profile", "harbor"]
+    if ctx.max_file_bytes is not None:
+        parts += ["--max-file-bytes", str(ctx.max_file_bytes)]
     return shlex.join(parts)
 
 
@@ -141,7 +176,7 @@ def make_finding(
     limits: str,
 ) -> Finding:
     key = f"{check_id}|{task.id}|{ev.subject}|{title}"
-    fid = f"{check_id}-{task.id}-{hashlib.sha256(key.encode()).hexdigest()[:8]}"
+    fid = f"{check_id}-{task.id}-{_sha256(key)[:8]}"
     return Finding(
         id=fid,
         check_id=check_id,

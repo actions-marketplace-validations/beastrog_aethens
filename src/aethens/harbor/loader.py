@@ -9,22 +9,22 @@ from __future__ import annotations
 
 import os
 import re
-import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from aethens.adapters.task_loader import resolve_max_file_bytes
+from aethens._tree import scan_tree
 from aethens.errors import (
     MissingFileError,
     SchemaError,
-    SymlinkEscapeError,
     TaskLoadError,
 )
 from aethens.harbor.detect import detect_language, language_from_toml
 from aethens.harbor.languages import LANGUAGES
 from aethens.harbor.limits import MAX_HARBOR_READ_BYTES, looks_binary
+from aethens.limits import resolve_max_file_bytes
 from aethens.models import Task
+from aethens.runner import valid_image
 
 _ID_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -50,8 +50,24 @@ def is_harbor_task(path: Path) -> bool:
     return (path / "task.toml").is_file() and (path / "tests" / "test.sh").is_file()
 
 
-def _inside(path: Path, root: Path) -> bool:
-    return path == root or path.is_relative_to(root)
+def timeout_sec(verifier: object, *, default: int = 60) -> int:
+    """Clamp ``[verifier].timeout_sec`` to 1..3600. Non-finite or huge values stay at *default*."""
+    if not isinstance(verifier, dict):
+        return default
+    raw = verifier.get("timeout_sec")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return default
+    if raw != raw or raw in (float("inf"), float("-inf")):  # NaN or ±inf
+        return default
+    try:
+        return max(1, min(3600, int(raw)))
+    except (OverflowError, ValueError):
+        return default
+
+
+def is_harbor_only(path: Path) -> bool:
+    """A Harbor directory that ``load_tasks`` loads as one: with a task.yaml it is a v1 task."""
+    return is_harbor_task(path) and not os.path.lexists(path / "task.yaml")
 
 
 def _safe_id(raw: str) -> str:
@@ -59,26 +75,6 @@ def _safe_id(raw: str) -> str:
     if not cleaned or not cleaned[0].isalnum():
         cleaned = "harbor-task"
     return cleaned[:100]
-
-
-def _scan_harbor_tree(root: Path) -> None:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        for name in sorted(dirnames + filenames):
-            p = Path(dirpath) / name
-            st = p.lstat()
-            if stat.S_ISLNK(st.st_mode):
-                target = p.resolve(strict=False)
-                if not _inside(target, root):
-                    raise SymlinkEscapeError(
-                        f"{p.relative_to(root)} points outside the task directory"
-                    )
-                if not target.exists():
-                    raise MissingFileError(f"{p.relative_to(root)} is a dangling symlink")
-                st = target.stat()
-            if stat.S_ISDIR(st.st_mode):
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                raise SchemaError(f"{p.relative_to(root)} is not a regular file or directory")
 
 
 def _is_verifier_path(rel: str) -> bool:
@@ -117,10 +113,11 @@ def load_harbor_task(
         cap = resolve_max_file_bytes(max_file_bytes)
     except ValueError as exc:
         raise SchemaError(str(exc)) from exc
-    _scan_harbor_tree(root)
+    scan_tree(root)
     try:
         meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+        # ValueError: integer past the digit limit. RecursionError: deeply nested tables/arrays.
         raise SchemaError(f"{toml_path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise SchemaError(f"{toml_path}: expected a table")
@@ -190,12 +187,11 @@ def load_harbor_task(
     image = "python:3.12-slim"
     if isinstance(env, dict) and isinstance(env.get("docker_image"), str) and env["docker_image"]:
         image = str(env["docker_image"])
-    timeout = 60
-    verifier_tbl = meta.get("verifier")
-    if isinstance(verifier_tbl, dict):
-        raw_timeout = verifier_tbl.get("timeout_sec")
-        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
-            timeout = max(1, min(3600, int(raw_timeout)))
+        if not valid_image(image):
+            raise SchemaError(
+                f"task.toml: docker_image {image[:300]!r} is not a valid image reference"
+            )
+    timeout = timeout_sec(meta.get("verifier"), default=60)
 
     starter = Path("environment") if (root / "environment").is_dir() else Path("tests")
     gold = Path("solution") if (root / "solution").is_dir() else Path("tests")
