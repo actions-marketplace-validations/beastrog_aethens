@@ -11,6 +11,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from aethens._text import md_text
 from aethens.models import Budget, Finding, JSONDict, Report, Severity
 from aethens.stats import clopper_pearson
 
@@ -138,8 +139,11 @@ def build_summary(report: Report, skipped: Sequence[SkippedTask] = ()) -> Summar
     """Aggregate a finished report. ``skipped`` tasks are listed and are not given a verdict."""
     audited: list[TaskVerdict] = []
     with_error = 0
+    by_task: dict[str, list[Finding]] = {}
+    for finding in report.findings:
+        by_task.setdefault(finding.task_id, []).append(finding)
     for task_id in report.task_ids:
-        mine = tuple(finding for finding in report.findings if finding.task_id == task_id)
+        mine = by_task.get(task_id, [])
         counts = _severity_counts(mine)
         if counts["error"] > 0:
             with_error += 1
@@ -193,10 +197,6 @@ def render_summary_json(summary: Summary) -> str:
     return json.dumps(summary.to_dict(), indent=2, sort_keys=False)
 
 
-def _esc(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
-
-
 def render_summary_markdown(summary: Summary) -> str:
     share = summary.tasks_with_error
     if share.low is None or share.high is None:
@@ -243,7 +243,7 @@ def render_summary_markdown(summary: Summary) -> str:
     ]
     for row in summary.tasks_audited:
         lines.append(
-            f"| {_esc(row.task_id)} | {row.verdict} | {row.error} | {row.warning} | {row.info} |"
+            f"| {md_text(row.task_id)} | {row.verdict} | {row.error} | {row.warning} | {row.info} |"
         )
     lines += ["", "### Tasks skipped", ""]
     if not summary.tasks_skipped:
@@ -251,7 +251,7 @@ def render_summary_markdown(summary: Summary) -> str:
     else:
         lines += ["| task | reason |", "|---|---|"]
         for skipped in summary.tasks_skipped:
-            lines.append(f"| {_esc(skipped.task_id)} | {_esc(skipped.reason)} |")
+            lines.append(f"| {md_text(skipped.task_id)} | {md_text(skipped.reason)} |")
         lines.append("")
     lines += [
         "KEEP / FIX / DROP follow the OD7 rule: DROP when C001 has an error "

@@ -4,25 +4,32 @@ Exit codes: 0 pass, 1 findings at or above --fail-on, 2 tool error, 3 timeout (a
 in C001 or C002 hit the task's timeout, so the gold verdict could not be established).
 Precedence: 2 > 3 > 1 > 0.
 
-An unexpected internal error, a report that cannot be written, SIGTERM and Ctrl-C (SIGINT) are
-tool errors (2): an uncaught exception would make Python exit 1, which CI reads as "findings".
-SIGTERM is turned into an exception so every runner's cleanup (container removal, temp
+An unexpected internal error, a report that cannot be written, SIGTERM, SIGHUP and Ctrl-C (SIGINT)
+are tool errors (2): an uncaught exception would make Python exit 1, which CI reads as "findings".
+Python also exits 120 when stdout or stderr cannot be flushed at the end; ``_discard`` avoids that.
+The signals are turned into exceptions so every runner's cleanup (container removal, temp
 directories) still runs; the message then says what that cleanup confirmed.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
+import shlex
 import signal
 import sys
+import time
 import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from aethens import __version__
+from aethens._signals import HOLD_S, STOP_SIGNALS
+from aethens._text import visible
 from aethens.adapters import load_task, load_tasks
-from aethens.audit import default_jobs, run_audit
+from aethens.audit import default_jobs, refuse_unsupported, run_audit
 from aethens.cache import DockerImageDigest, ResultCache, default_cache_dir
 from aethens.checks import (
     C001GoldSanity,
@@ -32,6 +39,7 @@ from aethens.checks import (
     C005OrderDependence,
     C006OverSpecified,
     C007RewardHacking,
+    C008HarborVerifier,
     Check,
     CheckContext,
 )
@@ -40,10 +48,13 @@ from aethens.errors import (
     AuditConfigError,
     DockerUnavailableError,
     FieldMapError,
+    ImporterError,
     MissingFileError,
+    RunnerError,
     SchemaError,
 )
-from aethens.importers import read_jsonl, write_task
+from aethens.harbor.loader import is_harbor_only
+from aethens.importers import read_jsonl, write_tasks
 from aethens.importers.bigcodebench import bigcodebench_drafts
 from aethens.importers.common import TaskDraft
 from aethens.importers.evalplus import humanevalplus_drafts, mbppplus_drafts
@@ -52,7 +63,7 @@ from aethens.importers.swebench import swebench_drafts
 from aethens.models import Budget, Report, Severity
 from aethens.probes import one_mutant, partial_gold, read_gold, write_probes
 from aethens.report import render_json, render_markdown
-from aethens.runner import DockerRunner, LocalRunner, Runner
+from aethens.runner import DockerRunner, LocalRunner, Runner, RunResult, RunSpec
 from aethens.runner.docker import LEDGER
 from aethens.scaffold import write_example
 from aethens.summary import build_summary, render_summary_json, render_summary_markdown
@@ -66,6 +77,7 @@ ALL_CHECKS: dict[str, type[Check]] = {
     "C005": C005OrderDependence,
     "C006": C006OverSpecified,
     "C007": C007RewardHacking,
+    "C008": C008HarborVerifier,
 }
 
 IMPORT_FORMATS: dict[str, Callable[[Iterable[Mapping[str, Any]]], Iterator[TaskDraft]]] = {
@@ -176,7 +188,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         choices=sorted(ALL_CHECKS),
         dest="checks",
-        help="run only this check (repeatable). Default: C001 through C007",
+        help=(
+            "run only this check (repeatable). Default: C001 through C007 "
+            "for aethens-task/v1; C008 for a Harbor task directory"
+        ),
     )
     audit.add_argument("--output", help="write the report to this file instead of stdout")
     audit.add_argument(
@@ -239,6 +254,15 @@ def build_parser() -> argparse.ArgumentParser:
             "container, writable container layer, dependencies baked into the image, "
             "still --network none. Select it only with this flag, never from a task file. "
             "Use harbor only on a disposable machine"
+        ),
+    )
+    audit.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=None,
+        help=(
+            "per-file size cap in bytes (default: 5242880). aethens-task/v1 rejects a "
+            "larger file; Harbor loading skips it and records the skip"
         ),
     )
     init = sub.add_parser(
@@ -319,43 +343,109 @@ def exit_code_for(report: Report, fail_on: Severity) -> int:
     return EXIT_OK
 
 
+def _select(
+    rows: list[dict[str, Any]], only: set[str], id_of: Callable[[dict[str, Any]], str]
+) -> list[dict[str, Any]]:
+    """The records named by --only, or all of them. An id without a record is an error."""
+    if not only:
+        return rows
+    by_id = [(id_of(row), row) for row in rows]
+    missing = only - {row_id for row_id, _ in by_id}
+    if missing:
+        raise ImporterError(f"--only: no record with the id {', '.join(sorted(missing))}")
+    return [row for row_id, row in by_id if row_id in only]
+
+
 def run_import(args: argparse.Namespace) -> int:
-    only = {s for s in args.only.split(",") if s}
+    only = {s.strip() for s in args.only.split(",") if s.strip()}
     try:
         rows = read_jsonl(Path(args.source))
+        if not rows:
+            raise ImporterError(f"{args.source}: no records")
         if args.format == "swe-jsonl":
             if not args.field_map:
                 raise FieldMapError("swe-jsonl requires --map MAP.yaml")
             field_map = load_field_map(Path(args.field_map))
-            if only:
-                rows = [r for r in rows if mapped_instance_id(r, field_map) in only]
+            rows = _select(rows, only, lambda row: mapped_instance_id(row, field_map))
             drafts = swe_jsonl_drafts(rows, field_map)
         else:
             if args.field_map:
                 raise FieldMapError("--map is only valid with format swe-jsonl")
-            if only:
-                rows = [r for r in rows if str(r.get(IMPORT_ID_FIELDS[args.format])) in only]
+            id_field = IMPORT_ID_FIELDS[args.format]
+            rows = _select(rows, only, lambda row: str(row.get(id_field)))
             drafts = IMPORT_FORMATS[args.format](rows)
-        out = Path(args.out)
-        out.mkdir(parents=True, exist_ok=True)
-        written = [write_task(d, out, overwrite=args.overwrite) for d in drafts]
-    except AethensError as exc:
-        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return EXIT_TOOL_ERROR
-    print(f"aethens: imported {len(written)} task(s) into {args.out}")
+        written = write_tasks(drafts, Path(args.out), overwrite=args.overwrite)
+    except (AethensError, OSError) as exc:
+        return _tool_error(exc)
+    _out(f"aethens: imported {len(written)} task(s) into {args.out}")
     return EXIT_OK
 
 
+class _StdoutError(Exception):
+    """Stdout cannot be written: a full disk, or a reader that went away."""
+
+
+def _discard(stream: TextIO) -> None:
+    """Point a stream that failed at the null device. Python flushes what is still buffered on
+    exit, and a second failure there would replace our exit code with 120."""
+    with contextlib.suppress(OSError):
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def _out(text: str) -> None:
+    """Print on stdout and flush. Characters the terminal's encoding lacks become escapes."""
+    encoding = sys.stdout.encoding or "utf-8"
+    try:
+        print(text.encode(encoding, "backslashreplace").decode(encoding), flush=True)
+    except OSError as exc:
+        _discard(sys.stdout)
+        raise _StdoutError(f"cannot write to stdout: {exc}") from exc
+
+
+def _err(message: str) -> None:
+    """Print on stderr. Paths and text from a task must not reach the terminal as escapes."""
+    try:
+        print(visible(message, keep="\t\n"), file=sys.stderr, flush=True)
+    except OSError:  # nowhere left to say it; the exit code still does
+        _discard(sys.stderr)
+
+
+class _StaticRunner:
+    """Runner used when the selected checks never execute task code (C008)."""
+
+    mode = "static"
+
+    def run(self, spec: RunSpec) -> RunResult:
+        raise RunnerError("static Harbor checks do not execute task code")
+
+
 class Terminated(BaseException):  # not Exception: generic handlers must not swallow it
-    """SIGTERM arrived; raised in the main thread so cleanup code runs."""
+    """SIGTERM or SIGHUP arrived; raised in the main thread so cleanup code runs."""
 
 
-def _on_sigterm(signum: int, _frame: object) -> None:
-    # Python runs this in the main thread between bytecode instructions. A wait in
-    # subprocess.Popen.wait (DockerRunner._wait) is interrupted, so the runner's finally removes
-    # the container. A future wait inside C code that ignores signals would delay this until it
-    # returns.
-    raise Terminated(f"terminated by signal {signum}")
+class _StopOnSignal:
+    """Turns the first stop signal into an exception and ignores repeats for ``HOLD_S`` seconds.
+
+    A cancelled CI job gets SIGINT and then SIGTERM, and people press Ctrl-C twice. The second
+    signal must not cut the cleanup short: that left containers running.
+
+    Python runs this in the main thread between bytecode instructions. A wait in
+    ``subprocess.Popen.wait`` (``DockerRunner._wait``) is interrupted, so the runner's finally
+    removes the container. A future wait inside C code that ignores signals would delay this
+    until it returns.
+    """
+
+    def __init__(self) -> None:
+        self._stopping_since: float | None = None
+
+    def __call__(self, signum: int, _frame: object) -> None:
+        now = time.monotonic()
+        if self._stopping_since is not None and now - self._stopping_since < HOLD_S:
+            return
+        self._stopping_since = now
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise Terminated(f"terminated by signal {signum}")
 
 
 def cleanup_summary() -> str:
@@ -371,26 +461,45 @@ def cleanup_summary() -> str:
     return f"cleanup ran: removal of all {started} container(s) confirmed"
 
 
+def _warn_about_leftovers() -> None:
+    left = LEDGER.directories_left()
+    if left:
+        _err(
+            f"aethens: warning: {len(left)} work director{'y' if len(left) == 1 else 'ies'} could "
+            f"not be deleted (they may hold another user's files): {' '.join(left)}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     LEDGER.reset()
-    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    stop = _StopOnSignal()
+    # An ignored SIGINT or SIGHUP stays ignored: that is how nohup and `&` in a script work.
+    previous = {
+        signum: signal.signal(signum, stop)
+        for signum in STOP_SIGNALS
+        if signum == signal.SIGTERM or signal.getsignal(signum) != signal.SIG_IGN
+    }
     try:
         return _main(argv)
     except Terminated as exc:
-        print(f"aethens: error: {exc}; {cleanup_summary()}", file=sys.stderr)
+        _err(f"aethens: error: {exc}; {cleanup_summary()}")
         return EXIT_TOOL_ERROR
     except KeyboardInterrupt:
-        print(f"aethens: error: interrupted (Ctrl-C); {cleanup_summary()}", file=sys.stderr)
+        _err(f"aethens: error: interrupted (Ctrl-C); {cleanup_summary()}")
+        return EXIT_TOOL_ERROR
+    except _StdoutError as exc:
+        _err(f"aethens: error: {exc}")
         return EXIT_TOOL_ERROR
     except Exception as exc:  # a crash must never look like "findings" (exit 1)
-        traceback.print_exc(file=sys.stderr)
-        print(f"aethens: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        _err(traceback.format_exc() + f"aethens: internal error: {type(exc).__name__}: {exc}")
         return EXIT_TOOL_ERROR
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        _warn_about_leftovers()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler or signal.SIG_DFL)  # None: not installed by Python
 
 
-def error_hint(exc: AethensError) -> str | None:
+def error_hint(exc: Exception) -> str | None:
     """A next step for the failures a first audit usually hits. None when we have nothing to add.
 
     The exception text itself stays the loader's or the runner's. Exit codes do not change.
@@ -413,11 +522,12 @@ def error_hint(exc: AethensError) -> str | None:
     return None
 
 
-def _print_tool_error(exc: AethensError) -> None:
-    print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+def _tool_error(exc: AethensError | OSError) -> int:
+    _err(f"aethens: error: {type(exc).__name__}: {exc}")
     hint = error_hint(exc)
     if hint is not None:
-        print(f"aethens: hint: {hint}", file=sys.stderr)
+        _err(f"aethens: hint: {hint}")
+    return EXIT_TOOL_ERROR
 
 
 def _probes(path: str, out: str, seed: int, kind: str) -> int:
@@ -430,12 +540,11 @@ def _probes(path: str, out: str, seed: int, kind: str) -> int:
         if kind in ("mutant", "both"):
             built.append(one_mutant(files, seed=seed, salt=task.id))
         written = write_probes(Path(out), built)
-    except AethensError as exc:
-        _print_tool_error(exc)
-        return EXIT_TOOL_ERROR
+    except (AethensError, OSError) as exc:
+        return _tool_error(exc)
     for folder in written:
-        print(folder)
-    print(
+        _out(str(folder))
+    _out(
         "These overlays are unreviewed. label_source is null. "
         "They are not C003 labels, and the verifier was not run."
     )
@@ -446,28 +555,28 @@ def _convert_tb2(tb2: str, out: str, only: str, docker_prefix: str) -> int:
     try:
         log = convert_tree(Path(tb2), Path(out), only=only, docker_prefix=docker_prefix)
     except AethensError as exc:
-        _print_tool_error(exc)
-        return EXIT_TOOL_ERROR
-    except OSError as exc:
-        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return EXIT_TOOL_ERROR
+        return _tool_error(exc)
+    except (OSError, RuntimeError) as exc:
+        return _tool_error(OSError(str(exc)))
     for name, row in log.items():
-        print(name, row["status"], row.get("reason", row.get("oracle_reward", "")))
+        outcome = row.get("reason", row.get("oracle_reward", ""))
+        _out(visible(f"{name} {row['status']} {outcome}"))
+    if any(row.get("status") == "error" for row in log.values()):
+        return EXIT_TOOL_ERROR
     return EXIT_OK
 
 
 def _init(path: str) -> int:
     try:
         written = write_example(Path(path))
-    except AethensError as exc:
-        print(f"aethens: error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return EXIT_TOOL_ERROR
-    print(f"Wrote {path} ({len(written)} files, schema aethens-task/v1).")
-    print("Next:")
-    print("  docker pull python:3.12-slim")
-    print("  # offline: docker load -i python-3.12-slim.tar")
-    print(f"  aethens audit {path} --budget smoke --check C001")
-    print(
+    except (AethensError, OSError) as exc:
+        return _tool_error(exc)
+    _out(
+        f"Wrote {path} ({len(written)} files, schema aethens-task/v1).\n"
+        "Next:\n"
+        "  docker pull python:3.12-slim\n"
+        "  # offline: docker load -i python-3.12-slim.tar\n"
+        f"  aethens audit {shlex.quote(path)} --budget smoke --check C001\n"
         "A full audit also runs C007. This example uses a plain unittest verifier, "
         "which those probes usually get past, so expect exit 1 until the harness "
         "judges the solution in a separate process."
@@ -490,13 +599,22 @@ def _main(argv: list[str] | None) -> int:
         parser.print_help()
         return EXIT_OK
     try:
+        _check_destinations(args.output, args.summary_out)
         runner: Runner
-        tasks = load_tasks(args.path)
+        tasks = load_tasks(args.path, max_file_bytes=args.max_file_bytes)
         docker_bin = "docker"
+        harbor_static = all(is_harbor_only(task.root) for task in tasks)
+        default_ids = ["C008"] if harbor_static else [i for i in ALL_CHECKS if i != "C008"]
+        ids = sorted(set(args.checks or default_ids))
+        checks = [ALL_CHECKS[i]() for i in ids]
+        refuse_unsupported(tasks, checks)  # before Docker is needed
+        static_only = ids == ["C008"]
         if args.unsafe_local and args.profile != "default":
             raise AuditConfigError("--profile harbor cannot be combined with --unsafe-local")
-        if args.unsafe_local:
-            print(UNSAFE_WARNING, file=sys.stderr)
+        if static_only:
+            runner = _StaticRunner()
+        elif args.unsafe_local:
+            _err(UNSAFE_WARNING)
             runner = LocalRunner(allow_unsafe_local=True)
         else:
             docker = DockerRunner(profile=args.profile)
@@ -504,14 +622,14 @@ def _main(argv: list[str] | None) -> int:
             docker_bin = docker.docker_bin
             runner = docker
             if args.profile == "harbor":
-                print(HARBOR_WARNING, file=sys.stderr)
-        ids = sorted(set(args.checks or ALL_CHECKS))
+                _err(HARBOR_WARNING)
         ctx = CheckContext(
             runner=runner,
             seed=args.seed,
             budget=Budget(args.budget),
             unsafe_local=args.unsafe_local,
             profile=args.profile if not args.unsafe_local else "default",
+            max_file_bytes=args.max_file_bytes,
         )
         jobs = default_jobs() if args.jobs is None else args.jobs
         cache: ResultCache | None = None
@@ -519,11 +637,11 @@ def _main(argv: list[str] | None) -> int:
         if not args.no_cache:
             cache_dir = args.cache_dir if args.cache_dir is not None else default_cache_dir()
             cache = ResultCache(cache_dir)
-            if not args.unsafe_local:
+            if not args.unsafe_local and not static_only:
                 fingerprint = DockerImageDigest(docker_bin)
         report = run_audit(
             tasks,
-            [ALL_CHECKS[i]() for i in ids],
+            checks,
             ctx,
             jobs=jobs,
             cache=cache,
@@ -531,41 +649,55 @@ def _main(argv: list[str] | None) -> int:
         )
         if cache is not None:
             noun = "task" if len(tasks) == 1 else "tasks"
-            print(
+            _err(
                 f"aethens: {len(tasks)} {noun} ({cache.hits} from cache, {cache.misses} ran) "
-                f"jobs={jobs}",
-                file=sys.stderr,
+                f"jobs={jobs}"
             )
+            if cache.not_stored:
+                _err(
+                    f"aethens: warning: {len(cache.not_stored)} result(s) could not be stored for "
+                    f"the next run, first: {cache.not_stored[0]}"
+                )
     except AethensError as exc:
-        _print_tool_error(exc)
-        return EXIT_TOOL_ERROR
+        return _tool_error(exc)
     text = render_json(report) if args.format == "json" else render_markdown(report)
     if args.output:
         try:
             Path(args.output).write_text(text + "\n", encoding="utf-8")
         except OSError as exc:
-            print(f"aethens: error: cannot write {args.output}: {exc}", file=sys.stderr)
+            _err(f"aethens: error: cannot write {args.output}: {exc}")
             return EXIT_TOOL_ERROR
     else:
-        print(text)
+        _out(text)
     if args.summary_out is not None:
         try:
             _write_summary(args.summary_out, report)
         except OSError as exc:
-            print(
-                f"aethens: error: cannot write summary in {args.summary_out}: {exc}",
-                file=sys.stderr,
-            )
-            return EXIT_TOOL_ERROR
-        except AethensError as exc:
-            _print_tool_error(exc)
+            _err(f"aethens: error: cannot write summary in {args.summary_out}: {exc}")
             return EXIT_TOOL_ERROR
     return exit_code_for(report, Severity(args.fail_on))
 
 
+def _check_destinations(output: str | None, summary_out: Path | None) -> None:
+    """Refuse a destination that cannot be written before the audit runs, not after it."""
+    if output is not None:
+        if os.path.isdir(output):
+            raise AuditConfigError(f"--output {output}: this is a directory")
+        if not os.path.exists(output):
+            _need_writable_dir("--output", output, os.path.dirname(output) or ".")
+        elif not os.access(output, os.W_OK):
+            raise AuditConfigError(f"--output {output}: this file is not writable")
+    if summary_out is not None:
+        existing = (p for p in (summary_out, *summary_out.parents) if os.path.exists(p))
+        _need_writable_dir("--summary-out", summary_out, next(existing, Path(".")))
+
+
+def _need_writable_dir(option: str, value: str | Path, directory: str | Path) -> None:
+    if not os.path.isdir(directory) or not os.access(directory, os.W_OK | os.X_OK):
+        raise AuditConfigError(f"{option} {value}: {directory} is not a directory we can write to")
+
+
 def _write_summary(directory: Path, report: Report) -> None:
-    if directory.exists() and not directory.is_dir():
-        raise SchemaError(f"{directory}: --summary-out must be a directory")
     directory.mkdir(parents=True, exist_ok=True)
     summary = build_summary(report)
     (directory / "summary.json").write_text(render_summary_json(summary) + "\n", encoding="utf-8")

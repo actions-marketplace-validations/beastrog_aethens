@@ -1,36 +1,164 @@
 ---
 import { assetUrl } from "../lib/asset";
+import { DOMAIN_LIVE, bookingHref } from "../config/site";
+import MonolithMedia from "./MonolithMedia.astro";
 
 const base = import.meta.env.BASE_URL;
 ---
 
-<section id="top" class="hero-stage" aria-labelledby="hero-heading">
-  <img
-    class="hero-photo"
-    src={assetUrl("images/hero-horizon.jpg")}
-    alt=""
-    width="1280"
-    height="720"
-    fetchpriority="high"
-  />
+<section
+  id="top"
+  class:list={["hero-stage", DOMAIN_LIVE && "hero-stage--monolith"]}
+  aria-labelledby="hero-heading"
+  data-hero-parallax
+>
+  {
+    DOMAIN_LIVE ? (
+      <MonolithMedia name="hero-monolith" class="hero-photo" />
+    ) : (
+      <img
+        class="hero-photo"
+        src={assetUrl("images/hero-horizon.jpg")}
+        alt=""
+        width="1280"
+        height="720"
+        fetchpriority="high"
+      />
+    )
+  }
+  {
+    DOMAIN_LIVE ? (
+      <div class="hero-stars" aria-hidden="true" data-hero-stars></div>
+      <div class="hero-arch-grid" aria-hidden="true"></div>
+    ) : null
+  }
   <div class="hero-scrim" aria-hidden="true"></div>
   <div class="hero-copy">
     <p class="kicker"><span class="kicker-dot" aria-hidden="true"></span>Verifier auditor · Apache-2.0</p>
     <h1 id="hero-heading" class="hero-h1">The score is only as honest as the tests.</h1>
-    <p class="hero-sub">
-      Aethens runs a task’s verifier against solutions it should accept and solutions it should
-      reject, then writes the evidence: what ran, what came back, and a command that repeats it.
-    </p>
+    {
+      DOMAIN_LIVE ? (
+        <p class="hero-sub">
+          Broken graders, leaked tests, and silent passes don’t announce themselves. They quietly
+          invalidate RL training runs and benchmark claims. Aethens pairs deterministic, sandboxed
+          checks (<span class="hero-range">C001–C008</span>) with senior human audit review, and
+          delivers a severity-ranked report with repros in five business days.
+        </p>
+      ) : (
+        <p class="hero-sub">
+          Aethens runs a task’s verifier against solutions it should accept and solutions it should
+          reject, then writes the evidence: what ran, what came back, and a command that repeats it.
+        </p>
+      )
+    }
     <div class="cmd-pill" style="margin-top:28px;">
       <span><span class="cmd-prompt">$</span><code id="install-cmd">pip install aethens</code></span>
       <button type="button" class="copy-btn" data-copy-target="install-cmd">Copy</button>
     </div>
     <div class="hero-ctas">
-      <a class="btn-primary" href={`${base}ledger/`}>Open the Ledger</a>
-      <a class="btn-secondary" href={`${base}audits/`}>Ask for an audit</a>
+      {
+        DOMAIN_LIVE ? (
+          <>
+            <a class="btn-primary" href={bookingHref}>Request a verifier audit</a>
+            <a class="btn-secondary" href={`${base}ledger/`}>Open the Ledger</a>
+          </>
+        ) : (
+          <>
+            <a class="btn-primary" href={`${base}ledger/`}>Open the Ledger</a>
+            <a class="btn-secondary" href={`${base}audits/`}>Ask for an audit</a>
+          </>
+        )
+      }
     </div>
     <p class="hero-caveat">
       A clean report is not a proof that a verifier is sound. Each check states its limit.
     </p>
   </div>
 </section>
+
+<script>
+  const MAX_SHIFT_PX = 8;
+
+  function bindHeroParallax() {
+    const stage = document.querySelector<HTMLElement>("[data-hero-parallax]");
+    if (!stage || stage.dataset.parallaxBound === "true") return;
+    stage.dataset.parallaxBound = "true";
+
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const coarse = window.matchMedia("(pointer: coarse)");
+
+    const enabled = () => !reduce.matches && !coarse.matches;
+
+    const setShift = (x: number, y: number) => {
+      stage.style.setProperty("--hero-shift-x", `${x.toFixed(2)}px`);
+      stage.style.setProperty("--hero-shift-y", `${y.toFixed(2)}px`);
+    };
+
+    const reset = () => {
+      stage.classList.remove("is-tracking");
+      stage.classList.toggle("is-parallax", enabled());
+      setShift(0, 0);
+    };
+
+    const onMove = (event: PointerEvent) => {
+      if (!enabled() || event.pointerType === "touch") {
+        reset();
+        return;
+      }
+      const rect = stage.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+      const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((event.clientY - rect.top) / rect.height) * 2 - 1;
+      const x = Math.max(-MAX_SHIFT_PX, Math.min(MAX_SHIFT_PX, nx * MAX_SHIFT_PX));
+      const y = Math.max(-MAX_SHIFT_PX, Math.min(MAX_SHIFT_PX, ny * MAX_SHIFT_PX));
+      stage.classList.add("is-parallax", "is-tracking");
+      setShift(x, y);
+    };
+
+    stage.addEventListener("pointermove", onMove);
+    stage.addEventListener("pointerleave", reset);
+    reduce.addEventListener("change", reset);
+    coarse.addEventListener("change", reset);
+    reset();
+  }
+
+  bindHeroParallax();
+  document.addEventListener("astro:page-load", bindHeroParallax);
+</script>
+
+{
+  DOMAIN_LIVE ? (
+    <script>
+      function bindHeroStars() {
+        const stars = document.querySelector<HTMLElement>("[data-hero-stars]");
+        const stage = document.querySelector<HTMLElement>("[data-hero-parallax]");
+        if (!stars || !stage || stars.dataset.starsBound === "true") return;
+        stars.dataset.starsBound = "true";
+
+        const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+        let onscreen = true;
+
+        const sync = () => {
+          const paused = reduce.matches || document.hidden || !onscreen;
+          stars.classList.toggle("is-paused", paused);
+          stars.hidden = reduce.matches;
+        };
+
+        const observer = new IntersectionObserver(
+          (entries) => {
+            onscreen = entries.some((entry) => entry.isIntersecting);
+            sync();
+          },
+          { threshold: 0.05 },
+        );
+        observer.observe(stage);
+        document.addEventListener("visibilitychange", sync);
+        reduce.addEventListener("change", sync);
+        sync();
+      }
+
+      bindHeroStars();
+      document.addEventListener("astro:page-load", bindHeroStars);
+    </script>
+  ) : null
+}
