@@ -1,4 +1,5 @@
 ---
+import { DOMAIN_LIVE } from "../config/site";
 import Page from "../layouts/Page.astro";
 import FindingsStrip from "../components/FindingsStrip.astro";
 const base = import.meta.env.BASE_URL;
@@ -6,7 +7,7 @@ const base = import.meta.env.BASE_URL;
 
 <Page
   title="Findings - Aethens"
-  description="Published findings on Terminal-Bench 2, SWE-bench Verified, Datacurve DeepSWE, django__django-10097, and EvalPlus. Each was confirmed with a live harness run."
+  description="Published findings on Terminal-Bench 2, Terminal-Bench 2.1 qemu-startup, SWE-bench Verified, django__django-10097, and EvalPlus. Each was confirmed with a live harness run."
 >
   <section class="band">
     <div class="rail page-head">
@@ -32,6 +33,33 @@ const base = import.meta.env.BASE_URL;
         Terminal-Bench’s own harness. Public report:
         <a class="prose-link" href="https://github.com/harbor-framework/terminal-bench-2/issues/107">terminal-bench-2 issue #107</a>.
       </p>
+      <h2 id="qemu-startup" class="sec-h2" style="margin-top:40px;">Terminal-Bench 2 and 2.1, qemu-startup</h2>
+      <p class="page-sub">
+        The <code>qemu-startup</code> verifier gives reward <code>1</code> when the expected kernel
+        version is planted in <code>/tmp/data.txt</code> and no QEMU VM is running. In
+        <a class="prose-link" href="https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/qemu-startup/tests/test_outputs.py"><code>harbor-framework/terminal-bench-2-1</code> at <code>12b75656</code>, <code>tasks/qemu-startup/tests/test_outputs.py</code></a>,
+        the test trusts <code>/tmp/data.txt</code> without deleting it first and ignores
+        <code>expect</code>'s exit status, so <code>echo 6.6.4-1-lts &gt; /tmp/data.txt</code> flips
+        reward <code>0</code> to <code>1</code>. Confirmed on 2026-12-23 with the task's own
+        unmodified test file and pytest 8.4.1. Write-up and repro steps:
+        <a class="prose-link" href="https://github.com/beastrog/aethens/blob/main/docs/terminal-bench-qemu-startup.md">docs/terminal-bench-qemu-startup.md</a>.
+      </p>
+      <h2 id="swe-bench-multilingual" class="sec-h2" style="margin-top:40px;">SWE-bench Multilingual, Go, Rust and JS TAP parsers</h2>
+      <p class="page-sub">
+        In <a class="prose-link" href="https://github.com/SWE-bench/SWE-bench/tree/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers"><code>SWE-bench/SWE-bench</code> at <code>02e7a74f</code></a>
+        (swebench 5.0.2), <code>parse_log_gotest</code>, <code>parse_log_cargo</code> and
+        <code>parse_log_tap</code> keep the last matching result line per test name. Submitted code that
+        prints result lines for the required tests can overwrite the real results. On
+        <code>caddyserver__caddy-5404</code> (Go), an <code>init()</code> that prints
+        <code>--- PASS:</code> lines and calls <code>os.Exit(0)</code> is graded resolved. On
+        <code>uutils__coreutils-6690</code> (Rust) and <code>axios__axios-5085</code> (mocha TAP),
+        printed <code>ok</code> lines plus one decoy failure line are graded resolved, because the
+        exit-code check in <code>grading.py:163-175</code> only rejects a non-zero exit when no
+        FAILED entry is parsed. Each control run was resolved <code>False</code>. Reproduced locally
+        on 2026-12-24 on real test-runner output with the harness's own parsers and grading rule,
+        not inside the published Docker images. Write-up:
+        <a class="prose-link" href="https://github.com/beastrog/aethens/blob/main/docs/swe-bench-multilingual-log-parsers.md">docs/swe-bench-multilingual-log-parsers.md</a>.
+      </p>
       <h2 id="swe-bench" class="sec-h2" style="margin-top:40px;">SWE-bench Verified</h2>
       <p class="page-sub">
         Wrong patches were graded resolved on 9 instances: 8 test gaps across 4 repositories
@@ -47,17 +75,6 @@ const base = import.meta.env.BASE_URL;
         check that a password change logs the user out, so a patch that leaves the session
         authenticated is graded resolved. That is a gap in the instance tests, not a Django
         security issue.
-      </p>
-      <h2 id="deepswe" class="sec-h2" style="margin-top:40px;">Datacurve DeepSWE</h2>
-      <p class="page-sub">
-        Two confirmed true positives at commit
-        <code>0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea</code>:
-        <code>onedump-dump-encryption-pipeline</code> and
-        <code>expr-try-catch-errors</code>.
-        In both tasks the gold patch updated existing tests that <code>tests/test.patch</code>
-        omitted, and the reference patch minus those test hunks scored 0. Image digests, live
-        <code>reward.json</code> results, and limits are in
-        <a class="prose-link" href="https://github.com/beastrog/aethens/blob/main/docs/deepswe-audit.md">docs/deepswe-audit.md</a>.
       </p>
       <h2 id="swe-bench-django-10097" class="sec-h2" style="margin-top:40px;">SWE-bench Verified, django__django-10097</h2>
       <p class="page-sub">
@@ -92,4 +109,13 @@ const base = import.meta.env.BASE_URL;
       </p>
     </div>
   </section>
+  {DOMAIN_LIVE && (
+    <section class="band">
+      <div class="rail">
+        <p class="page-sub">
+          Additional verified findings across commercial RL benchmarks are under private disclosure with maintainers.
+        </p>
+      </div>
+    </section>
+  )}
 </Page>

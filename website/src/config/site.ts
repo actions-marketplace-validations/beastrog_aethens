@@ -86,19 +86,26 @@ export const findings = {
     summary:
       "A broken solution scored full reward: 3 of 3 tests passed, reward 1. Confirmed with Terminal-Bench’s own harness.",
   },
+  qemuStartup: {
+    title: "Terminal-Bench 2 and 2.1, qemu-startup",
+    issueLabel: "docs/terminal-bench-qemu-startup.md",
+    href: "https://github.com/beastrog/aethens/blob/main/docs/terminal-bench-qemu-startup.md",
+    summary:
+      "qemu-startup gives reward 1 when 6.6.4-1-lts is planted in /tmp/data.txt and no QEMU VM is running.",
+  },
+  sweBenchMultilingual: {
+    title: "SWE-bench Multilingual, Go, Rust and JS TAP parsers",
+    issueLabel: "docs/swe-bench-multilingual-log-parsers.md",
+    href: "https://github.com/beastrog/aethens/blob/main/docs/swe-bench-multilingual-log-parsers.md",
+    summary:
+      "Printed result lines get failing Go, Rust and mocha TAP runs graded resolved, because each parser keeps the last matching line per test name.",
+  },
   sweBench: {
     title: "SWE-bench Verified",
     issueLabel: "SWE-bench issue #733",
     href: "https://github.com/SWE-bench/SWE-bench/issues/733",
     summary:
       "Wrong patches were graded resolved on 9 instances: 8 test gaps across 4 repositories, plus a sympy log-parser bug. Confirmed with swebench.harness.run_evaluation from swebench 5.0.2.",
-  },
-  deepSwe: {
-    title: "Datacurve DeepSWE",
-    issueLabel: "docs/deepswe-audit.md",
-    href: "https://github.com/beastrog/aethens/blob/main/docs/deepswe-audit.md",
-    summary:
-      "Two confirmed true positives at commit 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea. In both tasks the gold patch updated existing tests that tests/test.patch omitted, and the reference patch minus those test hunks scored 0.",
   },
   django10097: {
     title: "django__django-10097",
